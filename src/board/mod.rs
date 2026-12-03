@@ -196,6 +196,24 @@ impl Board {
         self.is_attacked_by(self.king_square(us), !us, self.occupied())
     }
 
+    // --- Règles de nulle -----------------------------------------------------
+
+    /// Vrai si la position courante est déjà apparue dans la partie (coups
+    /// joués depuis la position chargée).
+    ///
+    /// Seules les positions où le même camp avait le trait sont comparées (un
+    /// demi-coup sur deux), et seulement depuis la dernière prise ou le dernier
+    /// coup de pion : ces coups sont irréversibles, aucune position antérieure
+    /// ne peut se reproduire. La comparaison porte sur le hash Zobrist, qui
+    /// inclut les droits de roque et la prise en passant.
+    pub fn is_repetition(&self) -> bool {
+        let reversible = (self.halfmove_clock as usize).min(self.history.len());
+        // `history[len - i].hash` est le hash de la position d'il y a i demi-coups.
+        (4..=reversible)
+            .step_by(2)
+            .any(|plies_ago| self.history[self.history.len() - plies_ago].hash == self.hash)
+    }
+
     /// Hash Zobrist recalculé entièrement. Le hash courant est maintenu
     /// incrémentalement ; les deux doivent toujours coïncider.
     pub fn compute_hash(&self) -> u64 {
@@ -302,5 +320,68 @@ impl fmt::Display for Board {
         writeln!(f)?;
         writeln!(f, "FEN:  {}", self.to_fen())?;
         write!(f, "Hash: {:016x}", self.hash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn play(board: &mut Board, moves: &str) {
+        for text in moves.split_whitespace() {
+            let mv = board
+                .parse_uci_move(text)
+                .unwrap_or_else(|| panic!("coup illégal : {text}"));
+            board.make_move(mv);
+        }
+    }
+
+    #[test]
+    fn knights_going_back_and_forth_repeat_the_position() {
+        let mut board = Board::startpos();
+        play(&mut board, "g1f3 g8f6 f3g1");
+        assert!(!board.is_repetition());
+        play(&mut board, "f6g8");
+        assert!(board.is_repetition());
+        // La position suivante n'est apparue qu'une fois (après g1f3).
+        play(&mut board, "g1f3");
+        assert!(board.is_repetition());
+        play(&mut board, "b8c6");
+        assert!(!board.is_repetition());
+    }
+
+    #[test]
+    fn history_starts_at_the_loaded_position() {
+        // Le compteur de la FEN (50) dépasse l'historique disponible : seuls
+        // les coups joués depuis le chargement sont examinés.
+        let mut board = Board::from_fen("4k3/8/8/8/8/8/8/R3K3 w - - 50 80").unwrap();
+        assert!(!board.is_repetition());
+        play(&mut board, "a1a2 e8e7 a2a1");
+        assert!(!board.is_repetition());
+        play(&mut board, "e7e8");
+        assert!(board.is_repetition());
+    }
+
+    #[test]
+    fn a_pawn_move_resets_the_window() {
+        let mut board = Board::startpos();
+        play(&mut board, "g1f3 g8f6 e2e4 f6g8 f3g1 g8f6");
+        assert!(!board.is_repetition());
+        // Même position qu'après e2e4 : 4 demi-coups depuis le coup de pion.
+        play(&mut board, "g1f3");
+        assert_eq!(board.halfmove_clock(), 4);
+        assert!(board.is_repetition());
+    }
+
+    #[test]
+    fn castling_rights_are_part_of_the_position() {
+        // Même placement, mais les blancs ont perdu leurs droits de roque en
+        // déplaçant le roi : ce n'est pas une répétition.
+        let mut board =
+            Board::from_fen("r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1").unwrap();
+        play(&mut board, "e1f1 e8f8 f1e1 f8e8");
+        assert!(!board.is_repetition());
+        play(&mut board, "e1f1 e8f8 f1e1 f8e8");
+        assert!(board.is_repetition());
     }
 }

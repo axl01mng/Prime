@@ -2,11 +2,14 @@
 
 **Prime** est un moteur d'échecs écrit en Rust, à partir de zéro et sans
 aucune dépendance externe. Il parle le protocole UCI et se construit version
-par version : la v0.1 pose les fondations, avec une représentation du plateau
-en bitboards, une génération exacte des coups légaux et les outils perft qui
-le prouvent. La recherche et l'évaluation arrivent à partir de la v0.2.
+par version. La v0.1 a posé les fondations : un plateau en bitboards, une
+génération exacte des coups légaux et les outils perft qui le prouvent. La
+v0.2 lui apprend à jouer : Prime évalue une position et cherche le meilleur
+coup avec un négamax à élagage alpha-bêta.
 
-## Fonctionnalités de la v0.1
+## Fonctionnalités
+
+### Plateau et coups (v0.1)
 
 - Plateau en bitboards (`u64`) doublé d'un tableau de 64 cases, lecture et
   écriture FEN avec validation de la position.
@@ -18,6 +21,22 @@ le prouvent. La recherche et l'évaluation arrivent à partir de la v0.2.
 - `prime perft` avec le détail par coup (« divide »), la suite de positions de
   référence du Chess Programming Wiki et un benchmark en nœuds par seconde.
 - Réponse UCI minimale : `uci`, `isready`, `ucinewgame`, `quit`.
+
+### Évaluation et recherche (v0.2)
+
+- **Évaluation** : matériel (pion 100, cavalier 320, fou 330, tour 500,
+  dame 900) et tables de position de la « Simplified Evaluation Function » de
+  Tomasz Michniewski. Le roi a une table de milieu de partie (à l'abri derrière
+  ses pions) et une table de finale (au centre) : les deux sont interpolées
+  selon le matériel restant.
+- **Recherche** : négamax avec élagage alpha-bêta, à profondeur fixe, et
+  variante principale complète.
+- **Mats et nulles** : mat et pat détectés jusque sur les feuilles, mat le
+  plus court préféré, répétition de position et règle des 50 coups (un mat au
+  100e demi-coup reste un mat).
+- `prime search` cherche un coup et affiche le résultat au format UCI ;
+  `prime eval` détaille l'évaluation d'une position ; `prime bench` mesure
+  aussi la vitesse de la recherche.
 
 ## Compiler
 
@@ -46,13 +65,76 @@ Sans argument, Prime attend des commandes UCI sur l'entrée standard :
 ```text
 $ prime
 uci
-id name Prime 0.1.0
+id name Prime 0.2.0
 id author Axel Besombes
 uciok
 isready
 readyok
 quit
 ```
+
+Les commandes `position` et `go`, qui permettent de jouer depuis une interface
+graphique, arrivent en v0.3. En attendant, la recherche s'utilise en ligne de
+commande.
+
+### Chercher un coup
+
+```sh
+prime search <profondeur> [<fen> | startpos] [moves <coup>...]
+```
+
+Prime affiche la position, cherche à la profondeur demandée (en demi-coups),
+puis donne le résultat comme le ferait un moteur UCI : score du point de vue du
+camp au trait (`cp` en centipions, ou `mate` suivi du nombre de coups),
+nœuds visités, vitesse, temps en millisecondes, variante principale et meilleur
+coup.
+
+```text
+$ prime search 3 "k7/8/2K5/8/8/8/8/7R w - - 0 1"
+(diagramme de la position, FEN et hash)
+
+info depth 3 score mate 2 nodes 532 nps 11153039 time 0 pv c6b6 a8b8 h1h8
+bestmove c6b6
+```
+
+S'il n'y a aucun coup légal, la recherche répond `bestmove (none)` avec un
+score `mate 0` (mat) ou `cp 0` (pat).
+
+**Limite connue : l'effet d'horizon.** Sans recherche de quiescence (prévue en
+v0.4), la recherche s'arrête net à la profondeur demandée, même au milieu d'un
+échange. Par exemple :
+
+```text
+$ prime search 5 startpos moves e2e4 e7e5
+info depth 5 score cp 130 nodes 146742 nps 8518634 time 17 pv b1c3 b8c6 g1f3 g8f6 f3e5
+bestmove b1c3
+```
+
+La variante se termine par la prise du pion e5 par le cavalier. La reprise du
+cavalier par c6 serait le coup suivant, au-delà de l'horizon : le score de
++130 est donc trop optimiste. Les coups joués restent légaux et le matériel
+en prise immédiate est bien vu, mais les échanges peuvent être mal jugés.
+
+### Évaluer une position
+
+```sh
+prime eval [<fen> | startpos] [moves <coup>...]
+```
+
+```text
+$ prime eval startpos moves e2e4 d7d5 e4d5
+(diagramme de la position, FEN et hash)
+
+Material:              +100
+Piece-square tables:   +25 middlegame, +25 endgame
+Game phase:            24/24 (24 = middlegame, 0 = endgame)
+Evaluation (white):    +125 cp
+Evaluation (to move):  -125 cp
+```
+
+La phase de jeu vaut 24 quand toutes les pièces sont présentes et 0 quand il
+ne reste que les rois et les pions. La recherche utilise l'évaluation du point
+de vue du camp au trait (ici les noirs).
 
 ### perft et divide
 
@@ -108,26 +190,53 @@ en cas d'écart.
 ### Benchmark
 
 ```sh
-prime bench
+prime bench            # perft puis recherche
+prime bench perft      # perft seul
+prime bench search     # recherche seule
 ```
 
-Mesure la vitesse de perft (environ 777 millions de nœuds) et vérifie au
-passage chaque total. Au dernier niveau, les coups sont comptés sans être joués
-(« bulk counting »), comme le font habituellement les perft de moteurs : c'est
-possible parce que le générateur ne produit que des coups légaux.
+**perft.** Mesure la vitesse de perft (environ 777 millions de nœuds) et
+vérifie au passage chaque total. Au dernier niveau, les coups sont comptés sans
+être joués (« bulk counting »), comme le font habituellement les perft de
+moteurs : c'est possible parce que le générateur ne produit que des coups
+légaux.
 
-Résultat sur la machine de développement (un seul thread) :
+**Recherche.** Cherche chaque position de référence à une profondeur fixe. Le
+nombre total de nœuds est une signature : il ne change que si la recherche ou
+l'évaluation change. Il permettra de mesurer ce que gagneront le tri des coups
+et la table de transposition (v0.4).
 
-| position           | profondeur |      nœuds | temps (s) |     vitesse |
+Résultats sur la machine de développement (un seul thread). Les temps varient
+d'une exécution à l'autre : avec un code perft identique, la mesure de la v0.1
+donnait 238 Mnps au total.
+
+| perft              | profondeur |      nœuds | temps (s) |     vitesse |
 |--------------------|-----------:|-----------:|----------:|------------:|
-| startpos           |          6 | 119060324  |     0,459 | 259,3 Mnps  |
-| kiwipete           |          5 | 193690690  |     0,686 | 282,4 Mnps  |
-| position3          |          7 | 178633661  |     1,239 | 144,1 Mnps  |
-| position4          |          5 | 15833292   |     0,053 | 298,1 Mnps  |
-| position4-mirrored |          5 | 15833292   |     0,063 | 252,3 Mnps  |
-| position5          |          5 | 89941194   |     0,346 | 259,8 Mnps  |
-| position6          |          5 | 164075551  |     0,419 | 391,8 Mnps  |
-| **total**          |            | 777068004  |     3,265 | **238,0 Mnps** |
+| startpos           |          6 | 119060324  |     0,331 | 360,0 Mnps  |
+| kiwipete           |          5 | 193690690  |     0,432 | 448,8 Mnps  |
+| position3          |          7 | 178633661  |     0,865 | 206,5 Mnps  |
+| position4          |          5 | 15833292   |     0,042 | 374,6 Mnps  |
+| position4-mirrored |          5 | 15833292   |     0,041 | 386,1 Mnps  |
+| position5          |          5 | 89941194   |     0,215 | 418,1 Mnps  |
+| position6          |          5 | 164075551  |     0,351 | 467,5 Mnps  |
+| **total**          |            | 777068004  |     2,277 | **341,3 Mnps** |
+
+| recherche          | profondeur |     nœuds | temps (s) |    vitesse | coup  | score    |
+|--------------------|-----------:|----------:|----------:|-----------:|-------|----------|
+| startpos           |          7 | 2149564   |     0,205 | 10,5 Mnps  | b1c3  | cp 95    |
+| kiwipete           |          5 | 3562613   |     0,475 |  7,5 Mnps  | d5e6  | cp 315   |
+| position3          |          8 | 3293758   |     0,307 | 10,7 Mnps  | b4f4  | cp 15    |
+| position4          |          5 | 482267    |     0,083 |  5,8 Mnps  | c4c5  | cp -255  |
+| position4-mirrored |          5 | 452207    |     0,060 |  7,5 Mnps  | c5c4  | cp -255  |
+| position5          |          6 | 2689579   |     0,347 |  7,8 Mnps  | d7c8q | cp 330   |
+| position6          |          5 | 1217184   |     0,142 |  8,6 Mnps  | c3d5  | cp 155   |
+| **total**          |            | 13847172  |     1,618 | **8,6 Mnps** |     |          |
+
+La recherche est environ 40 fois plus lente que perft par nœud : chaque nœud
+est réellement joué, puis évalué ou développé, là où perft compte les coups du
+dernier niveau sans les jouer. Les positions 4 et 4 symétrique donnent le même
+score, comme attendu ; leurs nombres de nœuds diffèrent parce que les coups
+y sont essayés dans un autre ordre.
 
 ## Tests
 
@@ -152,7 +261,20 @@ assertions de debug actives. Ils prennent quelques secondes et couvrent :
   générateur ;
 - cas particuliers de génération (clouages, double échec, prise en passant
   découvrant le roi sur sa rangée, roque à travers une case attaquée, mat,
-  pat, promotions), lecture FEN (formes invalides rejetées) et UCI.
+  pat, promotions), lecture FEN (formes invalides rejetées) et UCI ;
+- **évaluation** : position initiale à 0, symétrie exacte (une position et sa
+  symétrique couleurs inversées ont la même évaluation), changement de signe
+  avec le trait, phase de jeu, roi à l'abri en milieu de partie et centralisé
+  en finale, tables vérifiées contre les fautes de recopie ;
+- **recherche** : l'alpha-bêta donne exactement le score d'un minimax sans
+  élagage (profondeurs 1 à 3 sur les sept positions de référence), en visitant
+  bien moins de nœuds ; la variante principale est légale et mène à une
+  feuille dont l'évaluation est le score annoncé ; le plateau est rendu
+  intact ;
+- **tactique et règles** : mat en un et en deux, préférence pour le mat le plus
+  court, mat subi, racine matée ou pate, dame gagnée, pat évité, répétition
+  réclamée par le camp perdant, règle des 50 coups (avec la priorité du mat),
+  détection des répétitions sur le plateau et format des scores UCI.
 
 ## Résultats perft : attendu et obtenu
 
@@ -236,7 +358,7 @@ valeurs attendues.
 ```text
 src/
 ├── lib.rs            déclaration des modules, nom, version et auteur du moteur
-├── main.rs           exécutable : mode UCI, perft, perft-suite, bench
+├── main.rs           exécutable : mode UCI, search, eval, perft, perft-suite, bench
 ├── types.rs          Color, PieceType, Piece, Square, CastlingRights, description des roques
 ├── bitboard.rs       Bitboard (u64), constantes de colonnes et rangées, itération sur les cases
 ├── attacks/
@@ -244,13 +366,17 @@ src/
 │   └── magic.rs      magic bitboards des fous et des tours
 ├── zobrist.rs        clés de hachage Zobrist, générées à la compilation
 ├── board/
-│   ├── mod.rs        Board : bitboards et mailbox, attaques, échecs, hash
+│   ├── mod.rs        Board : bitboards et mailbox, attaques, échecs, hash, répétitions
 │   ├── fen.rs        lecture et écriture FEN, validation de la position
 │   └── makemove.rs   make_move / unmake_move
 ├── moves.rs          Move (16 bits) et MoveList (tableau sur la pile)
 ├── movegen.rs        génération des coups légaux
 ├── perft.rs          perft, divide, positions de référence
-└── uci.rs            protocole UCI (minimal en v0.1)
+├── eval/
+│   ├── mod.rs        évaluation : matériel, phase de jeu, interpolation
+│   └── psqt.rs       tables de position, construites à la compilation
+├── search.rs         négamax alpha-bêta, scores de mat, variante principale
+└── uci.rs            protocole UCI (minimal jusqu'à la v0.3)
 tests/
 └── perft.rs          tests perft (positions CPW et positions pièges)
 ```
@@ -265,19 +391,41 @@ Quelques choix techniques :
   par une recherche aléatoire à graine fixe. Le générateur est conservé dans
   les tests, qui vérifient qu'il redonne exactement ces constantes. Au
   démarrage, il ne reste qu'à remplir les tables (moins de 1 ms).
-- **Prête pour la suite.** Le hash Zobrist incrémental servira la table de
-  transposition (v0.4) et la détection des répétitions. La case de prise en
-  passant n'est enregistrée que si une prise est réellement possible, pour que
-  deux positions identiques aient le même hash. Les coups tiennent sur 16 bits
-  (entrées de table compactes) et l'historique de `unmake_move` accueillera le
-  coup nul (v0.5).
+- **Hash et répétitions.** Le hash Zobrist incrémental sert déjà à détecter
+  les répétitions, et servira la table de transposition (v0.4). La case de
+  prise en passant n'est enregistrée que si une prise est réellement possible,
+  pour que deux positions identiques aient le même hash. La recherche des
+  répétitions ne remonte que jusqu'au dernier coup irréversible (prise ou coup
+  de pion), et ne compare qu'une position sur deux (même camp au trait).
+- **Évaluation interpolée.** Chaque terme a une valeur de milieu de partie et
+  une valeur de finale, mélangées selon la phase de jeu (cavalier et fou 1,
+  tour 2, dame 4 ; 24 au départ). Le roi passe ainsi progressivement de sa
+  table de milieu de partie à sa table de finale, sans le saut brutal d'un
+  critère « finale ou pas ». Les tables de position sont calculées à la
+  compilation pour chaque couleur.
+- **Scores de mat relatifs à la racine.** Un mat en n demi-coups vaut
+  `31000 - n` : le moteur préfère le mat le plus rapide et, s'il est perdu,
+  retarde le mat le plus possible. L'affichage UCI les convertit en coups
+  (`mate 2`, `mate -1`).
+- **Mats vus jusqu'aux feuilles.** Les coups sont générés avant de tester la
+  profondeur : une feuille sans coup légal est reconnue comme mat ou pat au
+  lieu d'être évaluée. Sinon, un mat donné au dernier demi-coup passerait
+  inaperçu. La génération étant très rapide, le coût reste modéré.
+- **Nulle dès la première répétition.** Dans l'arbre, une position déjà vue
+  vaut nulle : si elle se répète une fois, elle peut se répéter encore. C'est
+  la convention de la plupart des moteurs, plus simple et plus prudente que
+  d'attendre la troisième occurrence.
+- **Prête pour la suite.** Les coups tiennent sur 16 bits (entrées de table
+  compactes), l'historique de `unmake_move` accueillera le coup nul (v0.5) et
+  le moteur de recherche (`Searcher`) conserve ses tables d'une recherche à
+  l'autre, comme le fera la table de transposition.
 
 ## Feuille de route
 
 | version | contenu |
 |---------|---------|
-| **v0.1** | plateau en bitboards, FEN, coups légaux, make/unmake, perft (**cette version**) |
-| v0.2 | évaluation (matériel et tables de position), négamax avec élagage alpha-bêta |
+| v0.1 | plateau en bitboards, FEN, coups légaux, make/unmake, perft |
+| **v0.2** | évaluation (matériel et tables de position), négamax avec élagage alpha-bêta (**cette version**) |
 | v0.3 | protocole UCI complet (`uci`, `isready`, `position`, `go`, `stop`, `quit`) |
 | v0.4 | approfondissement itératif, tri des coups (MVV-LVA), table de transposition, recherche de quiescence |
 | v0.5 | coups killers, historique, réductions des coups tardifs, coup nul |

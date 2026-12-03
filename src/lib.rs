@@ -2,7 +2,7 @@
 //!
 //! Moteur d'échecs UCI écrit en Rust, sans dépendance externe.
 //!
-//! Organisation du code (v0.1) :
+//! Organisation du code (v0.2) :
 //!
 //! | module       | rôle                                                       |
 //! |--------------|------------------------------------------------------------|
@@ -10,20 +10,22 @@
 //! | [`bitboard`] | opérations sur les bitboards (`u64`)                       |
 //! | [`attacks`]  | tables d'attaques précalculées (sauts, magic bitboards)    |
 //! | [`zobrist`]  | clés de hachage Zobrist                                    |
-//! | [`board`]    | plateau, lecture/écriture FEN, `make_move`/`unmake_move`   |
+//! | [`board`]    | plateau, FEN, `make_move`/`unmake_move`, répétitions       |
 //! | [`moves`]    | encodage compact des coups, liste de coups                 |
 //! | [`movegen`]  | génération des coups légaux                                |
 //! | [`perft`]    | perft, « divide » et positions de référence                |
-//! | [`uci`]      | protocole UCI (minimal en v0.1, complet en v0.3)           |
-//!
-//! Les modules `search` (négamax alpha-bêta) et `eval` arrivent en v0.2.
+//! | [`eval`]     | évaluation : matériel et tables de position                |
+//! | [`search`]   | recherche négamax avec élagage alpha-bêta                  |
+//! | [`uci`]      | protocole UCI (minimal jusqu'à la v0.3)                    |
 
 pub mod attacks;
 pub mod bitboard;
 pub mod board;
+pub mod eval;
 pub mod movegen;
 pub mod moves;
 pub mod perft;
+pub mod search;
 pub mod types;
 pub mod uci;
 pub mod zobrist;

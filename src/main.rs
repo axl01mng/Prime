@@ -1,28 +1,36 @@
 //! Exécutable `prime`.
 //!
 //! Sans argument (ou avec `uci`), le moteur dialogue en UCI sur l'entrée et la
-//! sortie standard. Les autres commandes servent au développement : perft
-//! détaillé (« divide »), suite de positions de référence et benchmark.
+//! sortie standard. Les autres commandes servent au développement : recherche
+//! et évaluation d'une position, perft détaillé (« divide »), suite de
+//! positions de référence et benchmark.
 
 use std::env;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use prime::board::Board;
+use prime::eval::{evaluate, evaluate_detailed, MAX_PHASE};
 use prime::perft::{divide, perft, REFERENCE_POSITIONS};
+use prime::search::{Searcher, UciScore, MAX_DEPTH};
 use prime::{uci, ENGINE_NAME, ENGINE_VERSION};
 
 const USAGE: &str = "\
 Usage:
   prime                        start in UCI mode (default)
+  prime search <depth> [<fen> | startpos] [moves <move>...]
+                               search the position to a fixed depth (alpha-beta)
+  prime eval [<fen> | startpos] [moves <move>...]
+                               static evaluation of the position, term by term
   prime perft <depth> [<fen> | startpos] [moves <move>...]
                                perft with the node count of each move (divide)
   prime perft-suite            check the Chess Programming Wiki reference positions
-  prime bench                  perft speed benchmark (nodes per second)
+  prime bench [perft | search] speed benchmarks (both by default)
   prime help                   show this help
   prime version                show the version
 
-Example:
+Examples:
+  prime search 5 startpos moves e2e4 e7e5
   prime perft 4 \"r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1\" moves e1g1";
 
 fn main() -> ExitCode {
@@ -36,9 +44,11 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("search") => cmd_search(rest),
+        Some("eval") => cmd_eval(rest),
         Some("perft") => cmd_perft(rest),
         Some("perft-suite") => cmd_perft_suite(),
-        Some("bench") => cmd_bench(),
+        Some("bench") => cmd_bench(rest),
         Some("help" | "--help" | "-h") => {
             println!("{ENGINE_NAME} {ENGINE_VERSION}\n\n{USAGE}");
             ExitCode::SUCCESS
@@ -52,6 +62,79 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// `prime search <depth> [<fen> | startpos] [moves <move>...]` : recherche à
+/// profondeur fixe. Le résultat est affiché comme le ferait un moteur UCI
+/// (`info ...` puis `bestmove ...`).
+fn cmd_search(args: &[String]) -> ExitCode {
+    let depth = args.first().and_then(|arg| arg.parse::<u32>().ok());
+    let Some(depth) = depth.filter(|depth| (1..=MAX_DEPTH).contains(depth)) else {
+        eprintln!("usage: prime search <depth 1-{MAX_DEPTH}> [<fen> | startpos] [moves <move>...]");
+        return ExitCode::from(2);
+    };
+    let mut board = match position_from_args(&args[1..]) {
+        Ok(board) => board,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    prime::init();
+    println!("{board}\n");
+
+    let mut searcher = Searcher::new();
+    let start = Instant::now();
+    let result = searcher.search(&mut board, depth);
+    let elapsed = start.elapsed();
+
+    // Pas de champ `pv` quand il n'y a aucun coup (mat ou pat).
+    let pv: String = result.pv.iter().map(|mv| format!(" {mv}")).collect();
+    let pv = if pv.is_empty() {
+        pv
+    } else {
+        format!(" pv{pv}")
+    };
+    println!(
+        "info depth {} score {} nodes {} nps {} time {}{pv}",
+        result.depth,
+        UciScore(result.score),
+        result.nodes,
+        nodes_per_second(result.nodes, elapsed),
+        elapsed.as_millis(),
+    );
+    match result.best_move {
+        Some(mv) => println!("bestmove {mv}"),
+        None => println!("bestmove (none)"),
+    }
+    ExitCode::SUCCESS
+}
+
+/// `prime eval [<fen> | startpos] [moves <move>...]` : évaluation statique,
+/// terme par terme.
+fn cmd_eval(args: &[String]) -> ExitCode {
+    let board = match position_from_args(args) {
+        Ok(board) => board,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    println!("{board}\n");
+
+    let detail = evaluate_detailed(&board);
+    println!("Material:              {:+}", detail.material);
+    println!(
+        "Piece-square tables:   {:+} middlegame, {:+} endgame",
+        detail.positional.mg, detail.positional.eg
+    );
+    println!(
+        "Game phase:            {}/{MAX_PHASE} ({MAX_PHASE} = middlegame, 0 = endgame)",
+        detail.phase
+    );
+    println!("Evaluation (white):    {:+} cp", detail.value);
+    println!("Evaluation (to move):  {:+} cp", evaluate(&board));
+    ExitCode::SUCCESS
 }
 
 /// `prime perft <depth> [<fen> | startpos] [moves <move>...]`
@@ -169,9 +252,92 @@ fn cmd_perft_suite() -> ExitCode {
     }
 }
 
-/// `prime bench` : vitesse de perft sur les positions de référence.
-fn cmd_bench() -> ExitCode {
+/// `prime bench [perft | search]` : vitesse de perft et de la recherche sur
+/// les positions de référence (les deux si rien n'est précisé).
+fn cmd_bench(args: &[String]) -> ExitCode {
     prime::init();
+    match args.first().map(String::as_str) {
+        None => {
+            let perft_status = bench_perft();
+            println!();
+            bench_search();
+            perft_status
+        }
+        Some("perft") => bench_perft(),
+        Some("search") => {
+            bench_search();
+            ExitCode::SUCCESS
+        }
+        Some(other) => {
+            eprintln!("error: unknown benchmark '{other}' (expected 'perft' or 'search')");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Profondeur du banc d'essai de la recherche pour chaque position de
+/// référence, choisie pour que chacune prenne une fraction de seconde.
+const SEARCH_BENCH_DEPTHS: &[(&str, u32)] = &[
+    ("startpos", 7),
+    ("kiwipete", 5),
+    ("position3", 8),
+    ("position4", 5),
+    ("position4-mirrored", 5),
+    ("position5", 6),
+    ("position6", 5),
+];
+
+/// Recherche à profondeur fixe sur les positions de référence. Le nombre total
+/// de nœuds sert de signature : il ne change que si la recherche change.
+fn bench_search() {
+    println!("{ENGINE_NAME} {ENGINE_VERSION} search benchmark (fixed depth)\n");
+    println!(
+        "{:<20} {:>5} {:>12} {:>9} {:>12}  {:<9} score",
+        "position", "depth", "nodes", "time (s)", "speed", "best move"
+    );
+
+    let mut searcher = Searcher::new();
+    let mut total_nodes = 0;
+    let mut total_time = Duration::ZERO;
+    for &(name, depth) in SEARCH_BENCH_DEPTHS {
+        let position = REFERENCE_POSITIONS
+            .iter()
+            .find(|position| position.name == name)
+            .expect("position de référence connue");
+        let mut board = Board::from_fen(position.fen).expect("FEN de référence valide");
+        let start = Instant::now();
+        let result = searcher.search(&mut board, depth);
+        let elapsed = start.elapsed();
+        total_nodes += result.nodes;
+        total_time += elapsed;
+        let best_move = result
+            .best_move
+            .map_or_else(|| "(none)".to_string(), |mv| mv.to_string());
+        println!(
+            "{:<20} {:>5} {:>12} {:>9.3} {:>12}  {:<9} {}",
+            name,
+            depth,
+            result.nodes,
+            elapsed.as_secs_f64(),
+            format_speed(result.nodes, elapsed),
+            best_move,
+            UciScore(result.score)
+        );
+    }
+    println!("{}", "-".repeat(80));
+    println!(
+        "{:<20} {:>5} {:>12} {:>9.3} {:>12}",
+        "total",
+        "",
+        total_nodes,
+        total_time.as_secs_f64(),
+        format_speed(total_nodes, total_time)
+    );
+}
+
+/// Perft (comptage des feuilles) sur les positions de référence, avec contrôle
+/// des résultats.
+fn bench_perft() -> ExitCode {
     println!("{ENGINE_NAME} {ENGINE_VERSION} perft benchmark (leaf moves counted without being played)\n");
     println!(
         "{:<20} {:>5} {:>12} {:>9} {:>12}  check",
@@ -216,6 +382,16 @@ fn cmd_bench() -> ExitCode {
     } else {
         eprintln!("error: some node counts differ from the reference values");
         ExitCode::FAILURE
+    }
+}
+
+/// Nœuds par seconde, arrondis à l'entier (format UCI).
+fn nodes_per_second(nodes: u64, elapsed: Duration) -> u64 {
+    let seconds = elapsed.as_secs_f64();
+    if seconds <= 0.0 {
+        0
+    } else {
+        (nodes as f64 / seconds) as u64
     }
 }
 

@@ -4,7 +4,7 @@
 //!   compilation par des `const fn`.
 //! - Pièces glissantes (fou, tour, dame) : magic bitboards, construits au
 //!   premier usage (voir le sous-module `magic`).
-//! - [`between`] et [`line`] : cases entre deux cases alignées, et ligne
+//! - [`between`] et [`line()`] : cases entre deux cases alignées, et ligne
 //!   entière passant par elles ; elles servent pour les échecs et les clouages.
 
 mod magic;
