@@ -3,8 +3,8 @@
 //! Le hash d'une position est le XOR de clés aléatoires associées à chacun de
 //! ses éléments : chaque pièce sur sa case, les droits de roque, la colonne de
 //! la prise en passant éventuelle et le trait aux noirs. `make_move` le met à
-//! jour incrémentalement (un XOR par élément modifié). Il servira à la table
-//! de transposition (v0.4) et à la détection des répétitions.
+//! jour incrémentalement (un XOR par élément modifié). Il sert à indexer la
+//! table de transposition et à détecter les répétitions.
 //!
 //! Les clés sont générées à la compilation (SplitMix64, graine fixe).
 

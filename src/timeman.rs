@@ -3,14 +3,14 @@
 //! Le budget d'un coup a deux bornes :
 //! - **souple** : passé ce délai, la recherche ne commence pas de nouvelle
 //!   profondeur ;
-//! - **ferme** : passé ce délai, la profondeur en cours est interrompue (et
-//!   son travail perdu).
+//! - **ferme** : passé ce délai, la profondeur en cours est interrompue.
 //!
 //! Chaque profondeur coûte nettement plus que toutes les précédentes réunies.
 //! La borne souple vaut donc la moitié du temps visé : une profondeur commencée
-//! juste avant a une chance raisonnable de finir avant la borne ferme. Ces
-//! réglages simples seront revus quand la recherche saura tirer parti des
-//! profondeurs précédentes (v0.4).
+//! juste avant a une chance raisonnable de finir avant la borne ferme. Une
+//! profondeur interrompue n'est pas forcément perdue : dès que son premier coup
+//! (le meilleur de la profondeur précédente) a été cherché, le meilleur coup
+//! qu'elle a trouvé est retenu (voir [`crate::search`]).
 
 use std::time::Duration;
 

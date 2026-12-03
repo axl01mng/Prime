@@ -1,7 +1,7 @@
 //! Représentation des coups.
 //!
-//! Un coup tient sur 16 bits, ce qui permettra de le ranger tel quel dans la
-//! table de transposition (v0.4) :
+//! Un coup tient sur 16 bits, ce qui permet de le ranger tel quel dans la
+//! table de transposition :
 //!
 //! ```text
 //! bits 15..12 : type de coup
@@ -129,6 +129,13 @@ impl Move {
     #[inline]
     pub const fn to_u16(self) -> u16 {
         self.0
+    }
+
+    /// Coup reconstruit depuis sa valeur brute (voir [`Move::to_u16`]). Rien
+    /// ne garantit qu'il soit légal : c'est à l'appelant de le vérifier.
+    #[inline]
+    pub const fn from_u16(raw: u16) -> Move {
+        Move(raw)
     }
 }
 

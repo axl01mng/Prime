@@ -7,7 +7,11 @@ génération exacte des coups légaux et les outils perft qui le prouvent. La
 v0.2 lui apprend à jouer : Prime évalue une position et cherche le meilleur
 coup avec un négamax à élagage alpha-bêta. Depuis la v0.3, il parle le
 protocole UCI complet et se branche sur une interface graphique (Arena,
-Cute Chess, BanksiaGUI…) pour jouer des parties à la pendule.
+Cute Chess, BanksiaGUI…) pour jouer des parties à la pendule. La v0.4 rend la
+recherche plus juste et plus économe : approfondissement itératif, table de
+transposition, tri des coups et recherche de quiescence. À profondeur égale,
+elle visite environ dix fois moins de nœuds et ne s'arrête plus au milieu d'un
+échange.
 
 ## Fonctionnalités
 
@@ -55,6 +59,28 @@ Cute Chess, BanksiaGUI…) pour jouer des parties à la pendule.
   imposé), avec l'option `Move Overhead` pour compenser la latence de
   l'interface.
 
+### Recherche efficace (v0.4)
+
+- **Approfondissement itératif** : chaque profondeur essaie d'abord le
+  meilleur coup de la précédente, et la table de transposition lui fournit le
+  meilleur coup déjà trouvé dans les positions déjà rencontrées. Une profondeur
+  interrompue par le temps n'est plus perdue, pourvu que son premier coup ait
+  été entièrement cherché.
+- **Table de transposition** : 16 Mo par défaut (option `Hash`, de 1 à
+  4096 Mo), entrées de 16 octets. Elle coupe les positions dont le score est
+  déjà connu, et se conserve d'un coup à l'autre pendant la partie ;
+  `ucinewgame` et `Clear Hash` la vident.
+- **Tri des coups** : le coup de la table d'abord, puis les prises et les
+  promotions en dame, de la victime la plus précieuse à l'attaquant le moins
+  précieux (MVV-LVA), puis les coups calmes.
+- **Recherche de quiescence** : aux feuilles, la recherche continue sur les
+  prises et les promotions en dame jusqu'à une position calme. Le camp au trait
+  peut aussi s'en tenir à l'évaluation statique (« stand pat ») ; en échec,
+  toutes les parades sont examinées, et mats et pats sont reconnus.
+- Lignes `info` enrichies : `seldepth`, la plus grande profondeur atteinte
+  (quiescence comprise), et `hashfull`, le remplissage de la table en pour
+  mille.
+
 ## Compiler
 
 Prérequis : Rust stable, installé avec [rustup](https://rustup.rs). Prime est
@@ -93,29 +119,36 @@ uci
 isready
 position startpos moves e2e4 e7e5
 go depth 5
-id name Prime 0.3.0
+id name Prime 0.4.0
 id author Axel Besombes
+option name Hash type spin default 16 min 1 max 4096
+option name Clear Hash type button
 option name Move Overhead type spin default 30 min 0 max 5000
 uciok
 readyok
-info depth 1 score cp 50 nodes 30 nps 2013422 time 0 pv b1c3
-info depth 2 score cp 0 nodes 174 nps 1929046 time 0 pv b1c3 b8c6
-info depth 3 score cp 130 nodes 1899 nps 6234405 time 0 pv g1f3 b8c6 f3e5
-info depth 4 score cp -65 nodes 30601 nps 8420980 time 3 pv d1h5 d8f6 b1c3 f6f2
-info depth 5 score cp 130 nodes 177343 nps 8827646 time 20 pv b1c3 b8c6 g1f3 g8f6 f3e5
+info depth 1 seldepth 3 score cp 50 nodes 32 nps 1403508 hashfull 0 time 0 pv b1c3
+info depth 2 seldepth 8 score cp 0 nodes 273 nps 1839622 hashfull 0 time 0 pv b1c3 b8c6
+info depth 3 seldepth 6 score cp 50 nodes 1337 nps 4113846 hashfull 1 time 0 pv b1c3 b8c6 g1f3
+info depth 4 seldepth 16 score cp 0 nodes 9731 nps 5420264 hashfull 1 time 1 pv b1c3 b8c6 g1f3 g8f6
+info depth 5 seldepth 14 score cp 40 nodes 53428 nps 5547157 hashfull 4 time 9 pv b1c3 b8c6 g1f3 g8f6 d2d4
 bestmove b1c3
 ```
 
-Une ligne `info` est envoyée à la fin de chaque profondeur : score du point de
-vue du camp au trait, nœuds visités depuis le début (toutes profondeurs
-confondues), vitesse, temps écoulé en millisecondes et variante principale.
+Une ligne `info` est envoyée à la fin de chaque profondeur : profondeur
+nominale et profondeur sélective (`seldepth`, la plus longue suite de coups
+examinée, quiescence comprise), score du point de vue du camp au trait, nœuds
+visités depuis le début (toutes profondeurs confondues), vitesse, remplissage
+de la table de transposition (`hashfull`, en pour mille), temps écoulé en
+millisecondes et variante principale.
 
 | commande | effet |
 |----------|-------|
 | `uci` | identification, options, puis `uciok` |
 | `isready` | `readyok`, immédiatement, même pendant une recherche |
+| `setoption name Hash value <Mo>` | taille de la table de transposition (16 Mo par défaut, de 1 à 4096) ; la table est vidée |
+| `setoption name Clear Hash` | vide la table de transposition |
 | `setoption name Move Overhead value <ms>` | marge de temps réservée à chaque coup (30 ms par défaut, de 0 à 5000) |
-| `ucinewgame` | nouvelle partie (retour à la position initiale) |
+| `ucinewgame` | nouvelle partie : retour à la position initiale, table de transposition vidée |
 | `position startpos [moves <coup>...]` | position initiale, suivie de coups en notation UCI |
 | `position fen <fen> [moves <coup>...]` | position donnée en FEN, suivie de coups |
 | `go <paramètres>` | lance la recherche (voir ci-dessous) |
@@ -145,7 +178,8 @@ inconnue, FEN invalide (la position reste inchangée), coup illégal dans
 `position` (la position s'arrête au coup précédent, comme le fait Stockfish).
 `debug`, `register` et `ponderhit` sont acceptés sans effet : Prime ne
 réfléchit pas pendant le temps de l'adversaire et ne déclare donc pas
-l'option `Ponder`.
+l'option `Ponder`. Les options `Hash` et `Clear Hash` reçues pendant une
+recherche prennent effet à la fin de celle-ci.
 
 Si l'entrée se termine sans `quit` (commandes envoyées par un script, comme
 `printf 'position startpos\ngo depth 6\n' | prime`), une recherche limitée va à
@@ -158,24 +192,27 @@ son terme et donne son coup avant que le programme s'arrête.
 quarts de l'incrément. Il ne commence plus de nouvelle profondeur passé la
 moitié de ce temps visé, et interrompt la profondeur en cours à trois fois ce
 temps (jamais plus des trois quarts du temps restant). Une profondeur
-interrompue est abandonnée : le coup joué est celui de la dernière profondeur
-terminée. La profondeur 1 va toujours à son terme, pour qu'il y ait toujours un
-coup à jouer ; un coup forcé (seul coup légal) est joué tout de suite.
+interrompue compte si son premier coup, le meilleur de la profondeur
+précédente, a été entièrement cherché : le coup joué est alors le meilleur
+qu'elle a trouvé. Sinon, c'est celui de la dernière profondeur terminée. La
+profondeur 1 va toujours à son terme, pour qu'il y ait toujours un coup à
+jouer ; un coup forcé (seul coup légal) est joué tout de suite.
 
 Exemple réel, 60 s plus 1 s par coup, depuis la position initiale :
 
 ```text
 $ printf 'position startpos\ngo wtime 60000 btime 60000 winc 1000 binc 1000\n' | prime
-info depth 1 score cp 50 nodes 21 nps 2800000 time 0 pv b1c3
+info depth 1 seldepth 1 score cp 50 nodes 21 nps 1567164 hashfull 0 time 0 pv b1c3
 ...
-info depth 7 score cp 95 nodes 2441231 nps 9654094 time 252 pv b1c3 e7e6 e2e4 g8e7 f1c4 b8c6 c4e6
-info depth 8 score cp -60 nodes 22811635 nps 9273977 time 2459 pv e2e3 b8c6 b1c3 g8f6 g1f3 f6g4 e3e4 g4f2
-bestmove e2e3
+info depth 8 seldepth 24 score cp 0 nodes 1997116 nps 6359203 hashfull 153 time 314 pv e2e4 b8c6 g1f3 g8f6 e4e5 f6g4 d2d4 d7d5
+info depth 9 seldepth 26 score cp 25 nodes 9516668 nps 6507960 hashfull 508 time 1462 pv e2e4 e7e5 b1c3 b8c6 g1f3 g8f6 d2d4 f8b4 c1g5 b4c3 b2c3
+bestmove e2e4
 ```
 
-Temps visé : 59,97 s / 30 + 0,75 s ≈ 2,75 s. La profondeur 8 a commencé à
-0,25 s (avant la borne de 1,37 s) et s'est terminée à 2,46 s ; la moitié du
-temps visé étant passée, le moteur a joué.
+Temps visé : 59,97 s / 30 + 0,75 s ≈ 2,75 s. La profondeur 9 a commencé à
+0,31 s (avant la borne de 1,37 s) et s'est terminée à 1,46 s ; la moitié du
+temps visé étant passée, le moteur a joué. Avec la même cadence, la v0.3
+atteignait la profondeur 8 en 2,46 s.
 
 ### Chercher un coup
 
@@ -183,37 +220,56 @@ temps visé étant passée, le moteur a joué.
 prime search <profondeur> [<fen> | startpos] [moves <coup>...]
 ```
 
-Prime affiche la position, cherche à la profondeur demandée (en demi-coups),
-puis donne le résultat comme le ferait un moteur UCI : score du point de vue du
-camp au trait (`cp` en centipions, ou `mate` suivi du nombre de coups),
-nœuds visités, vitesse, temps en millisecondes, variante principale et meilleur
-coup.
+Prime affiche la position, puis cherche aux profondeurs 1, 2… jusqu'à la
+profondeur demandée (en demi-coups), avec une table de transposition neuve de
+16 Mo. Il affiche les résultats comme le ferait un moteur UCI : une ligne
+`info` par profondeur (score du point de vue du camp au trait, `cp` en
+centipions ou `mate` suivi du nombre de coups), puis le meilleur coup.
 
 ```text
 $ prime search 3 "k7/8/2K5/8/8/8/8/7R w - - 0 1"
 (diagramme de la position, FEN et hash)
 
-info depth 3 score mate 2 nodes 532 nps 11153039 time 0 pv c6b6 a8b8 h1h8
+info depth 1 seldepth 2 score cp 576 nodes 24 nps 1818181 hashfull 0 time 0 pv c6d5
+info depth 2 seldepth 2 score cp 557 nodes 69 nps 1002906 hashfull 0 time 0 pv c6d5 a8b8
+info depth 3 seldepth 4 score mate 2 nodes 594 nps 4119278 hashfull 0 time 0 pv c6b6 a8b8 h1h8
 bestmove c6b6
 ```
 
 S'il n'y a aucun coup légal, la recherche répond `bestmove (none)` avec un
 score `mate 0` (mat) ou `cp 0` (pat).
 
-**Limite connue : l'effet d'horizon.** Sans recherche de quiescence (prévue en
-v0.4), la recherche s'arrête net à la profondeur demandée, même au milieu d'un
-échange. Par exemple :
+**L'effet d'horizon corrigé par la quiescence.** En v0.3, la recherche
+s'arrêtait net à la profondeur demandée, même au milieu d'un échange :
 
 ```text
-$ prime search 5 startpos moves e2e4 e7e5
+$ prime search 5 startpos moves e2e4 e7e5        # v0.3
 info depth 5 score cp 130 nodes 146742 nps 8518634 time 17 pv b1c3 b8c6 g1f3 g8f6 f3e5
 bestmove b1c3
 ```
 
-La variante se termine par la prise du pion e5 par le cavalier. La reprise du
-cavalier par c6 serait le coup suivant, au-delà de l'horizon : le score de
-+130 est donc trop optimiste. Les coups joués restent légaux et le matériel
-en prise immédiate est bien vu, mais les échanges peuvent être mal jugés.
+La variante se terminait par la prise du pion e5 par le cavalier ; la reprise
+par le cavalier c6, au-delà de l'horizon, n'était pas vue, d'où un score de
++130 bien trop optimiste. En v0.4, la quiescence poursuit les prises jusqu'à
+une position calme :
+
+```text
+$ prime search 5 startpos moves e2e4 e7e5        # v0.4
+(diagramme de la position, FEN et hash)
+
+info depth 1 seldepth 3 score cp 50 nodes 32 nps 1576354 hashfull 0 time 0 pv b1c3
+info depth 2 seldepth 8 score cp 0 nodes 273 nps 1930693 hashfull 0 time 0 pv b1c3 b8c6
+info depth 3 seldepth 6 score cp 50 nodes 1337 nps 3846375 hashfull 1 time 0 pv b1c3 b8c6 g1f3
+info depth 4 seldepth 16 score cp 0 nodes 9731 nps 5416945 hashfull 1 time 1 pv b1c3 b8c6 g1f3 g8f6
+info depth 5 seldepth 14 score cp 40 nodes 53428 nps 6749027 hashfull 4 time 7 pv b1c3 b8c6 g1f3 g8f6 d2d4
+bestmove b1c3
+```
+
+Grâce aux prises qui prolongent les feuilles, certaines suites examinées
+atteignent 16 demi-coups (`seldepth`), et le score reste modeste à toutes les
+profondeurs. La profondeur 5 demande aussi près de trois fois moins de nœuds
+qu'en v0.3 (53 428 contre 146 742). Ce n'est pas encore un joueur fort :
+l'évaluation ne connaît que le matériel et les tables de position.
 
 ### Évaluer une position
 
@@ -301,42 +357,66 @@ vérifie au passage chaque total. Au dernier niveau, les coups sont comptés san
 moteurs : c'est possible parce que le générateur ne produit que des coups
 légaux.
 
-**Recherche.** Cherche chaque position de référence à une profondeur fixe. Le
-nombre total de nœuds est une signature : il ne change que si la recherche ou
-l'évaluation change. Il permettra de mesurer ce que gagneront le tri des coups
-et la table de transposition (v0.4).
+**Recherche.** Cherche chaque position de référence à une profondeur fixe,
+avec une table de transposition vidée avant chaque position. Le nombre total de
+nœuds est une signature : il ne change que si la recherche ou l'évaluation
+change.
 
 Résultats sur la machine de développement (un seul thread). Les temps varient
 d'une exécution à l'autre : avec un code perft identique, la mesure de la v0.1
-donnait 238 Mnps au total.
+donnait 238 Mnps au total, celle de la v0.3 341 Mnps.
 
 | perft              | profondeur |      nœuds | temps (s) |     vitesse |
 |--------------------|-----------:|-----------:|----------:|------------:|
-| startpos           |          6 | 119060324  |     0,331 | 360,0 Mnps  |
-| kiwipete           |          5 | 193690690  |     0,432 | 448,8 Mnps  |
-| position3          |          7 | 178633661  |     0,865 | 206,5 Mnps  |
-| position4          |          5 | 15833292   |     0,042 | 374,6 Mnps  |
-| position4-mirrored |          5 | 15833292   |     0,041 | 386,1 Mnps  |
-| position5          |          5 | 89941194   |     0,215 | 418,1 Mnps  |
-| position6          |          5 | 164075551  |     0,351 | 467,5 Mnps  |
-| **total**          |            | 777068004  |     2,277 | **341,3 Mnps** |
+| startpos           |          6 | 119060324  |     0,327 | 364,5 Mnps  |
+| kiwipete           |          5 | 193690690  |     0,437 | 443,1 Mnps  |
+| position3          |          7 | 178633661  |     0,801 | 223,0 Mnps  |
+| position4          |          5 | 15833292   |     0,043 | 371,7 Mnps  |
+| position4-mirrored |          5 | 15833292   |     0,041 | 387,9 Mnps  |
+| position5          |          5 | 89941194   |     0,215 | 419,2 Mnps  |
+| position6          |          5 | 164075551  |     0,347 | 472,3 Mnps  |
+| **total**          |            | 777068004  |     2,210 | **351,6 Mnps** |
 
 | recherche          | profondeur |     nœuds | temps (s) |    vitesse | coup  | score    |
 |--------------------|-----------:|----------:|----------:|-----------:|-------|----------|
-| startpos           |          7 | 2149564   |     0,205 | 10,5 Mnps  | b1c3  | cp 95    |
-| kiwipete           |          5 | 3562613   |     0,475 |  7,5 Mnps  | d5e6  | cp 315   |
-| position3          |          8 | 3293758   |     0,307 | 10,7 Mnps  | b4f4  | cp 15    |
-| position4          |          5 | 482267    |     0,083 |  5,8 Mnps  | c4c5  | cp -255  |
-| position4-mirrored |          5 | 452207    |     0,060 |  7,5 Mnps  | c5c4  | cp -255  |
-| position5          |          6 | 2689579   |     0,347 |  7,8 Mnps  | d7c8q | cp 330   |
-| position6          |          5 | 1217184   |     0,142 |  8,6 Mnps  | c3d5  | cp 155   |
-| **total**          |            | 13847172  |     1,618 | **8,6 Mnps** |     |          |
+| startpos           |          8 | 1997116   |     0,317 |  6,3 Mnps  | e2e4  | cp 0     |
+| kiwipete           |          7 | 3868538   |     0,692 |  5,6 Mnps  | d5e6  | cp 30    |
+| position3          |         12 | 3222632   |     0,452 |  7,1 Mnps  | b4f4  | cp 38    |
+| position4          |          8 | 930646    |     0,153 |  6,1 Mnps  | c4c5  | cp -512  |
+| position4-mirrored |          8 | 931311    |     0,153 |  6,1 Mnps  | c5c4  | cp -512  |
+| position5          |          7 | 1060943   |     0,151 |  7,0 Mnps  | d7c8q | cp 563   |
+| position6          |          7 | 2148746   |     0,337 |  6,4 Mnps  | c3d5  | cp 15    |
+| **total**          |            | 14159932  |     2,255 | **6,3 Mnps** |     |          |
 
-La recherche est environ 40 fois plus lente que perft par nœud : chaque nœud
-est réellement joué, puis évalué ou développé, là où perft compte les coups du
-dernier niveau sans les jouer. Les positions 4 et 4 symétrique donnent le même
-score, comme attendu ; leurs nombres de nœuds diffèrent parce que les coups
-y sont essayés dans un autre ordre.
+Les profondeurs du benchmark de recherche ont été relevées en v0.4 (de 1 à 4
+demi-coups selon la position), pour qu'il dure toujours environ deux secondes.
+Les positions 4 et 4 symétrique donnent le même score, comme attendu ; leurs
+nombres de nœuds diffèrent parce que les coups de même valeur y sont essayés
+dans un autre ordre.
+
+**v0.3 contre v0.4, à profondeurs égales** (celles du benchmark de la v0.3,
+chaque position cherchée avec `prime search`) :
+
+| position           | profondeur | nœuds v0.3 | nœuds v0.4 | rapport | score v0.3 | score v0.4 |
+|--------------------|-----------:|-----------:|-----------:|--------:|-----------:|-----------:|
+| startpos           |          7 |  2 149 564 |    580 650 |   3,7 × |      cp 95 |      cp 35 |
+| kiwipete           |          5 |  3 562 613 |    299 456 |  11,9 × |     cp 315 |      cp 40 |
+| position3          |          8 |  3 293 758 |     79 709 |  41,3 × |      cp 15 |      cp 30 |
+| position4          |          5 |    482 267 |     36 849 |  13,1 × |    cp -255 |    cp -484 |
+| position4-mirrored |          5 |    452 207 |     34 564 |  13,1 × |    cp -255 |    cp -484 |
+| position5          |          6 |  2 689 579 |    270 748 |   9,9 × |     cp 330 |     cp 524 |
+| position6          |          5 |  1 217 184 |    119 383 |  10,2 × |     cp 155 |      cp 35 |
+| **total**          |            | 13 847 172 |  1 421 359 | **9,7 ×** |          |            |
+
+Au total, la v0.4 visite 9,7 fois moins de nœuds et met 0,24 s au lieu de
+1,62 s, alors que chacune de ses feuilles est prolongée par la quiescence. Les
+nœuds de quiescence sont comptés. Chaque nœud coûte un peu plus cher
+(environ 6 Mnps contre 8,6) : sondage de la table, notation des coups pour le
+tri, et génération de tous les coups légaux aux nœuds de quiescence, dont
+seules les prises sont gardées. Les scores changent eux aussi, parce que la v0.4 ne s'arrête plus au
+milieu d'un échange. Les +315 de Kiwipete en v0.3, par exemple, venaient de
+la variante `d5e6 b4c3 e6f7 e8f8 f3f6`, qui se termine par la prise du cavalier
+f6 par la dame, sans voir la reprise.
 
 ## Tests
 
@@ -366,11 +446,23 @@ assertions de debug actives. Ils prennent quelques secondes et couvrent :
   symétrique couleurs inversées ont la même évaluation), changement de signe
   avec le trait, phase de jeu, roi à l'abri en milieu de partie et centralisé
   en finale, tables vérifiées contre les fautes de recopie ;
-- **recherche** : l'alpha-bêta donne exactement le score d'un minimax sans
-  élagage (profondeurs 1 à 3 sur les sept positions de référence), en visitant
-  bien moins de nœuds ; la variante principale est légale et mène à une
-  feuille dont l'évaluation est le score annoncé ; le plateau est rendu
-  intact ;
+- **recherche** : sans table de transposition, l'alpha-bêta avec tri des
+  coups et quiescence donne exactement le score d'un minimax sans élagage
+  suivi d'une quiescence complète (six positions calmes, jusqu'à la
+  profondeur 4), et le coup choisi atteint bien ce score ; élagage et tri
+  visitent plus de dix fois moins de nœuds que le minimax, et la table de
+  transposition en retire encore ; avec ou sans table, la variante principale
+  est légale et mène à une position calme dont l'évaluation est le score
+  annoncé ; le plateau est rendu intact ;
+- **quiescence** : un pion défendu n'est pas pris par la dame, même à la
+  profondeur 1 ; après 1.e4 e5, le score reste modeste à la profondeur 5 ;
+- **table de transposition** : entrées de 16 octets, enregistrement et
+  lecture, hash différent sur la même entrée, scores de mat ramenés à la
+  distance de la racine, politique de remplacement, remplissage, table
+  désactivée ; une seconde recherche identique visite plus de deux fois moins
+  de nœuds, et une table vidée oublie tout ;
+- **tri des coups** : ordre MVV-LVA, coup de la table en premier, promotions,
+  prise en passant, sélection des seuls coups tactiques pour la quiescence ;
 - **tactique et règles** : mat en un et en deux, préférence pour le mat le plus
   court, mat subi, racine matée ou pate, dame gagnée, pat évité, répétition
   réclamée par le camp perdant, règle des 50 coups (avec la priorité du mat),
@@ -378,12 +470,14 @@ assertions de debug actives. Ils prennent quelques secondes et couvrent :
 - **recherche pilotée par des limites** : un rapport par profondeur,
   identique à une recherche isolée à cette profondeur ; arrêt sur mat établi,
   limite de nœuds, délai, ordre d'arrêt (la profondeur 1 étant toujours
-  terminée) ; coup forcé joué tout de suite ; restriction des coups de la
+  terminée) ; profondeur interrompue retenue dès que son premier coup est
+  cherché ; coup forcé joué tout de suite ; restriction des coups de la
   racine ; budgets de temps de toutes les cadences ;
 - **protocole UCI**, commande par commande : `position` (coups, FEN, erreurs),
   `go` sous toutes ses formes, `stop`, `isready` pendant une recherche,
   recherche infinie qui attend `stop`, `quit` pendant une recherche,
-  `setoption` ;
+  `setoption` (dont `Hash` et `Clear Hash`, différées si une recherche est en
+  cours) et `ucinewgame`, qui vide la table ;
 - **UCI de bout en bout** (`tests/uci.rs`) : le programme est lancé comme le
   ferait une interface graphique, et piloté par son entrée et sa sortie
   standard (échange initial, courte partie, `stop` et `isready` pendant une
@@ -489,7 +583,11 @@ src/
 ├── eval/
 │   ├── mod.rs        évaluation : matériel, phase de jeu, interpolation
 │   └── psqt.rs       tables de position, construites à la compilation
-├── search.rs         négamax alpha-bêta, scores de mat, variante principale, limites et arrêt
+├── search/
+│   ├── mod.rs        approfondissement itératif, alpha-bêta, quiescence, scores de mat, limites et arrêt
+│   ├── tt.rs         table de transposition
+│   ├── ordering.rs   tri des coups (coup de la table, MVV-LVA)
+│   └── tests.rs      tests de la recherche (comparaison au minimax, tactique, limites)
 ├── timeman.rs        gestion du temps : budget de chaque coup
 └── uci.rs            protocole UCI, recherche dans un fil d'exécution à part
 tests/
@@ -507,8 +605,8 @@ Quelques choix techniques :
   par une recherche aléatoire à graine fixe. Le générateur est conservé dans
   les tests, qui vérifient qu'il redonne exactement ces constantes. Au
   démarrage, il ne reste qu'à remplir les tables (moins de 1 ms).
-- **Hash et répétitions.** Le hash Zobrist incrémental sert déjà à détecter
-  les répétitions, et servira la table de transposition (v0.4). La case de
+- **Hash et répétitions.** Le hash Zobrist incrémental sert à détecter les
+  répétitions et à indexer la table de transposition. La case de
   prise en passant n'est enregistrée que si une prise est réellement possible,
   pour que deux positions identiques aient le même hash. La recherche des
   répétitions ne remonte que jusqu'au dernier coup irréversible (prise ou coup
@@ -523,10 +621,11 @@ Quelques choix techniques :
   `31000 - n` : le moteur préfère le mat le plus rapide et, s'il est perdu,
   retarde le mat le plus possible. L'affichage UCI les convertit en coups
   (`mate 2`, `mate -1`).
-- **Mats vus jusqu'aux feuilles.** Les coups sont générés avant de tester la
-  profondeur : une feuille sans coup légal est reconnue comme mat ou pat au
-  lieu d'être évaluée. Sinon, un mat donné au dernier demi-coup passerait
-  inaperçu. La génération étant très rapide, le coût reste modéré.
+- **Mats vus jusqu'aux feuilles.** La quiescence génère tous les coups légaux
+  avant de ne garder que les prises : une feuille sans coup légal est reconnue
+  comme mat ou pat au lieu d'être évaluée. Sinon, un mat donné au dernier
+  demi-coup passerait inaperçu. La génération étant très rapide, le coût reste
+  modéré.
 - **Nulle dès la première répétition.** Dans l'arbre, une position déjà vue
   vaut nulle : si elle se répète une fois, elle peut se répéter encore. C'est
   la convention de la plupart des moteurs, plus simple et plus prudente que
@@ -538,18 +637,45 @@ Quelques choix techniques :
   partagé, consulté à chaque nœud ; le temps, plus coûteux à lire, n'est
   consulté que tous les 1024 nœuds. Chaque ligne est écrite d'un bloc et
   envoyée aussitôt.
-- **Profondeurs croissantes, version minimale.** Pour pouvoir s'arrêter à tout
-  moment avec un coup sûr, `go` cherche à la profondeur 1, puis 2, 3… et garde
-  le résultat de la dernière profondeur terminée. En v0.3, chaque profondeur
-  repart de zéro, ce qui coûte de 5 à 20 % de nœuds en plus (selon la
-  position) qu'une recherche directe à la profondeur finale. La v0.4 en fera
-  un vrai approfondissement itératif : la variante de la profondeur
-  précédente et la table de transposition guideront le tri des coups, et la
-  gestion du temps sera revue en conséquence.
+- **Approfondissement itératif.** `go` cherche à la profondeur 1, puis 2, 3…
+  pour pouvoir s'arrêter à tout moment avec un coup sûr. Chaque profondeur
+  profite des précédentes : à la racine, le meilleur coup de la profondeur
+  précédente est essayé en premier ; ailleurs, la table de transposition
+  fournit le meilleur coup déjà trouvé. Une profondeur interrompue compte dès
+  que son premier coup a été entièrement cherché : un coup qui l'a dépassé
+  ensuite est meilleur, à une profondeur plus grande. Seul un arrêt avant ce
+  premier coup fait perdre le travail de la profondeur en cours.
+- **Table de transposition.** Un tableau d'entrées de 16 octets : hash
+  complet (pour écarter les collisions d'indice), coup, score, profondeur,
+  nature du score (exact, borne inférieure ou supérieure) et génération de la
+  recherche. L'indice est fait des bits de poids fort de `hash × taille`, ce
+  qui permet n'importe quelle taille de table, pas seulement des puissances de
+  deux. Une entrée ne cède sa place qu'à la même position, à une recherche au
+  moins aussi profonde, ou si elle date d'une recherche précédente. Les scores
+  de mat y sont comptés depuis la position elle-même, puis ramenés à la
+  distance de la racine à la lecture.
+- **Coupures de table prudentes.** Un score de la table ne sert que si sa
+  profondeur suffit. Une borne inférieure coupe si elle atteint bêta, une borne
+  supérieure si elle ne dépasse pas alpha. Un score exact n'est repris que
+  s'il sort de la fenêtre : à l'intérieur, il arrêterait la variante
+  principale sur cette position. La position est donc recherchée, pour que la
+  variante affichée aille jusqu'au bout et mène bien au score annoncé (ce que
+  vérifient les tests).
+- **Tri paresseux.** Chaque coup reçoit une note : coup de la table, puis
+  prises et promotions en dame par MVV-LVA, puis coups calmes, et enfin les
+  sous-promotions sans prise. Les coups ne sont pas triés d'avance : à chaque
+  tirage, le meilleur restant est choisi. Après une coupure bêta, souvent dès
+  le premier coup, le reste n'est jamais trié. À note égale, l'ordre de la
+  génération est conservé.
+- **Quiescence simple.** Prises et promotions en dame seulement ; « stand
+  pat » hors échec ; toutes les parades en échec, ce qui détecte les mats au
+  bout d'une suite de prises. Aucune prise n'est encore écartée d'avance (pas
+  d'évaluation statique des échanges) : la quiescence explore aussi les prises
+  perdantes, ce qui suffit pour l'instant.
 - **Prête pour la suite.** Les coups tiennent sur 16 bits (entrées de table
   compactes), l'historique de `unmake_move` accueillera le coup nul (v0.5) et
-  le moteur de recherche (`Searcher`) conserve ses tables d'une recherche à
-  l'autre, comme le fera la table de transposition.
+  le moteur de recherche (`Searcher`), qui conserve déjà sa table d'une
+  recherche à l'autre, accueillera de même les coups killers et l'historique.
 
 ## Feuille de route
 
@@ -557,8 +683,8 @@ Quelques choix techniques :
 |---------|---------|
 | v0.1 | plateau en bitboards, FEN, coups légaux, make/unmake, perft |
 | v0.2 | évaluation (matériel et tables de position), négamax avec élagage alpha-bêta |
-| **v0.3** | protocole UCI complet (`uci`, `isready`, `position`, `go`, `stop`, `quit`), gestion du temps (**cette version**) |
-| v0.4 | approfondissement itératif, tri des coups (MVV-LVA), table de transposition, recherche de quiescence |
+| v0.3 | protocole UCI complet (`uci`, `isready`, `position`, `go`, `stop`, `quit`), gestion du temps |
+| **v0.4** | approfondissement itératif, tri des coups (MVV-LVA), table de transposition, recherche de quiescence (**cette version**) |
 | v0.5 | coups killers, historique, réductions des coups tardifs, coup nul |
 | v0.6 | évaluation raffinée |
 | v1.0 | réseau NNUE, multithread, tournois automatisés avec cutechess-cli |

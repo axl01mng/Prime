@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use prime::board::Board;
 use prime::eval::{evaluate, evaluate_detailed, MAX_PHASE};
 use prime::perft::{divide, perft, REFERENCE_POSITIONS};
-use prime::search::{Searcher, UciScore, MAX_DEPTH};
+use prime::search::{Limits, Searcher, UciScore, MAX_DEPTH};
 use prime::{uci, ENGINE_NAME, ENGINE_VERSION};
 
 const USAGE: &str = "\
@@ -64,9 +64,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// `prime search <depth> [<fen> | startpos] [moves <move>...]` : recherche à
-/// profondeur fixe. Le résultat est affiché comme le ferait un moteur UCI
-/// (`info ...` puis `bestmove ...`).
+/// `prime search <depth> [<fen> | startpos] [moves <move>...]` : recherche
+/// jusqu'à une profondeur donnée. Le résultat est affiché comme le ferait un
+/// moteur UCI (une ligne `info` par profondeur, puis `bestmove ...`).
 fn cmd_search(args: &[String]) -> ExitCode {
     let depth = args.first().and_then(|arg| arg.parse::<u32>().ok());
     let Some(depth) = depth.filter(|depth| (1..=MAX_DEPTH).contains(depth)) else {
@@ -83,8 +83,13 @@ fn cmd_search(args: &[String]) -> ExitCode {
     prime::init();
     println!("{board}\n");
 
-    let result = Searcher::new().search(&mut board, depth);
-    println!("{}", result.uci_info());
+    let limits = Limits {
+        depth: Some(depth),
+        ..Limits::default()
+    };
+    let result = Searcher::new().think(&mut board, &limits, |result| {
+        println!("{}", result.uci_info());
+    });
     match result.best_move {
         Some(mv) => println!("bestmove {mv}"),
         None => println!("bestmove (none)"),
@@ -260,17 +265,18 @@ fn cmd_bench(args: &[String]) -> ExitCode {
 /// Profondeur du banc d'essai de la recherche pour chaque position de
 /// référence, choisie pour que chacune prenne une fraction de seconde.
 const SEARCH_BENCH_DEPTHS: &[(&str, u32)] = &[
-    ("startpos", 7),
-    ("kiwipete", 5),
-    ("position3", 8),
-    ("position4", 5),
-    ("position4-mirrored", 5),
-    ("position5", 6),
-    ("position6", 5),
+    ("startpos", 8),
+    ("kiwipete", 7),
+    ("position3", 12),
+    ("position4", 8),
+    ("position4-mirrored", 8),
+    ("position5", 7),
+    ("position6", 7),
 ];
 
-/// Recherche à profondeur fixe sur les positions de référence. Le nombre total
-/// de nœuds sert de signature : il ne change que si la recherche change.
+/// Recherche jusqu'à une profondeur fixe sur les positions de référence, table
+/// de transposition vidée avant chacune. Le nombre total de nœuds sert de
+/// signature : il ne change que si la recherche ou l'évaluation change.
 fn bench_search() {
     println!("{ENGINE_NAME} {ENGINE_VERSION} search benchmark (fixed depth)\n");
     println!(
@@ -287,6 +293,7 @@ fn bench_search() {
             .find(|position| position.name == name)
             .expect("position de référence connue");
         let mut board = Board::from_fen(position.fen).expect("FEN de référence valide");
+        searcher.clear_hash();
         let start = Instant::now();
         let result = searcher.search(&mut board, depth);
         let elapsed = start.elapsed();

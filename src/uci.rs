@@ -10,7 +10,7 @@
 //! | `uci` | identification, options, puis `uciok` |
 //! | `isready` | `readyok`, immédiatement, même pendant une recherche |
 //! | `setoption name <nom> [value <valeur>]` | règle une option |
-//! | `ucinewgame` | nouvelle partie |
+//! | `ucinewgame` | nouvelle partie (la table de transposition est vidée) |
 //! | `position (startpos \| fen <fen>) [moves <coup>...]` | fixe la position |
 //! | `go [<paramètre>...]` | lance la recherche (voir [`GoCommand`]) |
 //! | `stop` | arrête la recherche, qui donne aussitôt son meilleur coup |
@@ -21,8 +21,11 @@
 //! réfléchit pas pendant le temps de l'adversaire (« ponder ») et ne déclare
 //! donc pas l'option `Ponder`.
 //!
-//! La seule option est `Move Overhead` : le temps (en millisecondes) réservé à
-//! chaque coup pour la latence entre le moteur et l'interface.
+//! Options :
+//! - `Hash` : taille de la table de transposition, en mégaoctets ;
+//! - `Clear Hash` : vide la table de transposition ;
+//! - `Move Overhead` : le temps (en millisecondes) réservé à chaque coup pour
+//!   la latence entre le moteur et l'interface.
 
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +34,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::board::Board;
+use crate::search::tt::{DEFAULT_HASH_MB, MAX_HASH_MB};
 use crate::search::{Limits, SearchResult, Searcher, MAX_DEPTH};
 use crate::timeman::{clock_budget, movetime_budget};
 use crate::types::Color;
@@ -179,6 +183,12 @@ pub struct UciEngine<W: Write + Send + 'static> {
     out: Arc<Mutex<W>>,
     board: Board,
     move_overhead: Duration,
+    /// Taille demandée pour la table de transposition (option `Hash`).
+    hash_mb: usize,
+    /// Taille effective de la table de transposition.
+    applied_hash_mb: usize,
+    /// Vider la table dès que le moteur de recherche est disponible.
+    clear_hash_pending: bool,
     /// Moteur de recherche au repos ; pendant une recherche, il est prêté au
     /// fil de recherche, qui le rend en se terminant.
     searcher: Option<Searcher>,
@@ -189,11 +199,14 @@ pub struct UciEngine<W: Write + Send + 'static> {
 
 impl<W: Write + Send + 'static> UciEngine<W> {
     pub fn new(out: W) -> UciEngine<W> {
-        let searcher = Searcher::new();
+        let searcher = Searcher::with_hash_mb(DEFAULT_HASH_MB);
         UciEngine {
             out: Arc::new(Mutex::new(out)),
             board: Board::startpos(),
             move_overhead: Duration::from_millis(DEFAULT_MOVE_OVERHEAD),
+            hash_mb: DEFAULT_HASH_MB,
+            applied_hash_mb: DEFAULT_HASH_MB,
+            clear_hash_pending: false,
             stop: searcher.stop_flag(),
             searcher: Some(searcher),
             search: None,
@@ -213,6 +226,8 @@ impl<W: Write + Send + 'static> UciEngine<W> {
             "ucinewgame" => {
                 self.stop_search();
                 self.board = Board::startpos();
+                self.clear_hash_pending = true;
+                self.apply_hash_options();
             }
             "position" => self.cmd_position(args),
             "go" => self.cmd_go(args),
@@ -247,6 +262,10 @@ impl<W: Write + Send + 'static> UciEngine<W> {
         self.send(&format!("id name {ENGINE_NAME} {ENGINE_VERSION}"));
         self.send(&format!("id author {ENGINE_AUTHOR}"));
         self.send(&format!(
+            "option name Hash type spin default {DEFAULT_HASH_MB} min 1 max {MAX_HASH_MB}"
+        ));
+        self.send("option name Clear Hash type button");
+        self.send(&format!(
             "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD} min 0 max {MAX_MOVE_OVERHEAD}"
         ));
         self.send("uciok");
@@ -272,8 +291,50 @@ impl<W: Write + Send + 'static> UciEngine<W> {
                     "info string invalid value for Move Overhead (0 to {MAX_MOVE_OVERHEAD} ms)"
                 )),
             }
+        } else if name.eq_ignore_ascii_case("Hash") {
+            match value.and_then(|value| value.parse::<usize>().ok()) {
+                Some(mb) if (1..=MAX_HASH_MB).contains(&mb) => {
+                    self.hash_mb = mb;
+                    self.apply_hash_options();
+                }
+                _ => self.send(&format!(
+                    "info string invalid value for Hash (1 to {MAX_HASH_MB} MB)"
+                )),
+            }
+        } else if name.eq_ignore_ascii_case("Clear Hash") {
+            self.clear_hash_pending = true;
+            self.apply_hash_options();
         } else {
             self.send(&format!("info string unknown option: {name}"));
+        }
+    }
+
+    /// Applique les options de la table de transposition au moteur de
+    /// recherche. Pendant une recherche (ce que la norme UCI ne prévoit pas),
+    /// elles attendent qu'elle se termine.
+    fn apply_hash_options(&mut self) {
+        let Some(searcher) = self.searcher.as_mut() else {
+            return;
+        };
+        let mut error = None;
+        if self.hash_mb != self.applied_hash_mb {
+            match searcher.resize_hash(self.hash_mb) {
+                Ok(()) => {
+                    self.applied_hash_mb = self.hash_mb;
+                    self.clear_hash_pending = false; // la table est neuve
+                }
+                Err(err) => {
+                    self.hash_mb = self.applied_hash_mb;
+                    error = Some(err);
+                }
+            }
+        }
+        if self.clear_hash_pending {
+            searcher.clear_hash();
+            self.clear_hash_pending = false;
+        }
+        if let Some(err) = error {
+            self.send(&format!("info string {err}"));
         }
     }
 
@@ -417,12 +478,13 @@ impl<W: Write + Send + 'static> UciEngine<W> {
             Err(_) => {
                 // Le fil a paniqué (impossible en version optimisée, où une
                 // panique arrête le programme) : on repart d'un moteur neuf.
-                let searcher = Searcher::new();
+                let searcher = Searcher::with_hash_mb(self.applied_hash_mb);
                 self.stop = searcher.stop_flag();
                 searcher
             }
         };
         self.searcher = Some(searcher);
+        self.apply_hash_options();
     }
 }
 
@@ -515,6 +577,8 @@ mod tests {
             [
                 format!("id name Prime {ENGINE_VERSION}"),
                 format!("id author {ENGINE_AUTHOR}"),
+                "option name Hash type spin default 16 min 1 max 4096".to_string(),
+                "option name Clear Hash type button".to_string(),
                 "option name Move Overhead type spin default 30 min 0 max 5000".to_string(),
                 "uciok".to_string(),
             ]
@@ -579,7 +643,7 @@ mod tests {
     fn go_depth_reports_every_depth_then_the_best_move() {
         let lines = run(&["position startpos", "go depth 4"]);
         for depth in 1..=4 {
-            let prefix = format!("info depth {depth} score ");
+            let prefix = format!("info depth {depth} seldepth ");
             assert!(
                 lines.iter().any(|line| line.starts_with(&prefix)),
                 "{lines:#?}"
@@ -630,10 +694,15 @@ mod tests {
 
     #[test]
     fn go_nodes_and_movetime_are_respected() {
-        let lines = run(&["position startpos", "go nodes 1000"]);
-        // Profondeurs 1 à 3 : 849 nœuds en tout ; la profondeur 4 dépasse.
-        assert!(lines.iter().any(|line| line.starts_with("info depth 3")));
-        assert!(!lines.iter().any(|line| line.starts_with("info depth 4")));
+        let lines = run(&["position startpos", "go nodes 5000"]);
+        let last_info = lines.iter().rev().find(|l| l.starts_with("info")).unwrap();
+        let nodes: u64 = last_info
+            .split_whitespace()
+            .skip_while(|&word| word != "nodes")
+            .nth(1)
+            .and_then(|n| n.parse().ok())
+            .unwrap();
+        assert!(nodes <= 5000, "{last_info}");
         bestmove(&lines);
 
         let start = Instant::now();
@@ -714,17 +783,67 @@ mod tests {
         assert!(output.text().is_empty());
 
         engine.handle("setoption name Move Overhead value -5");
-        engine.handle("setoption name Hash value 16");
+        engine.handle("setoption name Threads value 4");
         engine.handle("setoption Hash");
         assert_eq!(
             output.lines(),
             [
                 "info string invalid value for Move Overhead (0 to 5000 ms)",
-                "info string unknown option: Hash",
+                "info string unknown option: Threads",
                 "info string expected: setoption name <name> [value <value>]",
             ]
         );
         assert_eq!(engine.move_overhead, Duration::ZERO);
+    }
+
+    fn hash_entries(engine: &UciEngine<Output>) -> usize {
+        engine.searcher.as_ref().unwrap().hash_entries()
+    }
+
+    #[test]
+    fn setoption_hash_resizes_and_clears_the_table() {
+        let (mut engine, output) = engine();
+        assert_eq!(hash_entries(&engine), 16 * 65_536);
+        engine.handle("setoption name Hash value 1");
+        assert_eq!(hash_entries(&engine), 65_536);
+        engine.handle("setoption name Hash value 0");
+        engine.handle("setoption name Hash value 9999");
+        assert_eq!(output.lines().len(), 2);
+        assert!(output.lines()[0].starts_with("info string invalid value for Hash"));
+        assert_eq!(hash_entries(&engine), 65_536);
+
+        // Une même recherche répétée coûte bien moins cher, sauf après
+        // `Clear Hash` ou `ucinewgame`, qui vident la table.
+        let nodes_of = |engine: &mut UciEngine<Output>| {
+            output.clear();
+            engine.handle("go depth 5");
+            engine.finish();
+            let lines = output.lines();
+            let last_info = lines.iter().rev().find(|l| l.starts_with("info")).unwrap();
+            last_info
+                .split_whitespace()
+                .skip_while(|&word| word != "nodes")
+                .nth(1)
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap()
+        };
+        let first = nodes_of(&mut engine);
+        assert!(nodes_of(&mut engine) < first);
+        engine.handle("setoption name Clear Hash");
+        assert_eq!(nodes_of(&mut engine), first);
+        assert!(nodes_of(&mut engine) < first);
+        engine.handle("ucinewgame");
+        assert_eq!(nodes_of(&mut engine), first);
+    }
+
+    #[test]
+    fn hash_options_sent_during_a_search_wait_for_its_end() {
+        let (mut engine, _) = engine();
+        engine.handle("go infinite");
+        engine.handle("setoption name Hash value 2");
+        assert!(engine.searcher.is_none());
+        engine.handle("stop");
+        assert_eq!(hash_entries(&engine), 2 * 65_536);
     }
 
     #[test]
