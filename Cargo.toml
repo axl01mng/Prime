@@ -1,0 +1,23 @@
+[package]
+name = "prime"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+authors = ["Axel Besombes"]
+description = "Prime, un moteur d'échecs UCI écrit en Rust à partir de zéro"
+readme = "README.md"
+
+# Aucune dépendance : le moteur n'utilise que la bibliothèque standard.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+# Les tests perft parcourent des millions de positions : on les compile
+# optimisés, tout en gardant les assertions de debug et les contrôles de
+# dépassement d'entiers hérités du profil `dev`.
+[profile.test]
+opt-level = 3

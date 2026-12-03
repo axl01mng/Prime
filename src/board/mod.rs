@@ -1,0 +1,306 @@
+//! Le plateau de jeu.
+//!
+//! La position est représentée de deux façons complémentaires, toujours
+//! maintenues ensemble :
+//! - des bitboards par type de pièce et par couleur, pour la génération des
+//!   coups et le calcul des attaques ;
+//! - un tableau de 64 cases (« mailbox »), pour savoir immédiatement quelle
+//!   pièce occupe une case.
+//!
+//! Le plateau conserve aussi l'historique nécessaire pour annuler les coups
+//! (`unmake_move`), ainsi qu'un hash Zobrist mis à jour incrémentalement.
+
+mod fen;
+mod makemove;
+
+pub use fen::{FenError, STARTPOS_FEN};
+
+use std::fmt;
+
+use crate::attacks::{bishop_attacks, king_attacks, knight_attacks, pawn_attacks, rook_attacks};
+use crate::bitboard::{lsb, squares, Bitboard};
+use crate::moves::Move;
+use crate::types::{CastlingRights, Color, Piece, PieceType, Square};
+use crate::zobrist;
+
+/// Ce que `make_move` sauvegarde pour que `unmake_move` puisse restaurer la
+/// position : tout ce qui ne se déduit pas du coup lui-même.
+#[derive(Copy, Clone, Debug)]
+struct Undo {
+    mv: Move,
+    captured: Option<Piece>,
+    castling: CastlingRights,
+    ep_square: Option<Square>,
+    halfmove_clock: u32,
+    hash: u64,
+}
+
+/// Position d'échecs complète.
+#[derive(Clone)]
+pub struct Board {
+    /// Pièces par type, les deux couleurs confondues.
+    pieces: [Bitboard; 6],
+    /// Pièces par couleur.
+    colors: [Bitboard; 2],
+    /// Pièce posée sur chaque case.
+    mailbox: [Option<Piece>; 64],
+    side_to_move: Color,
+    castling: CastlingRights,
+    /// Case de prise en passant. Elle n'est renseignée que si un pion peut
+    /// effectivement y prendre (au moins pseudo-légalement), pour que deux
+    /// positions identiques aient toujours le même hash.
+    ep_square: Option<Square>,
+    /// Demi-coups depuis la dernière prise ou le dernier coup de pion (règle
+    /// des 50 coups).
+    halfmove_clock: u32,
+    fullmove_number: u32,
+    hash: u64,
+    history: Vec<Undo>,
+}
+
+impl Board {
+    /// Plateau vide, sans roi : état intermédiaire de la lecture d'une FEN.
+    fn empty() -> Board {
+        Board {
+            pieces: [0; 6],
+            colors: [0; 2],
+            mailbox: [None; 64],
+            side_to_move: Color::White,
+            castling: CastlingRights::NONE,
+            ep_square: None,
+            halfmove_clock: 0,
+            fullmove_number: 1,
+            hash: 0,
+            history: Vec::with_capacity(256),
+        }
+    }
+
+    /// Position initiale.
+    pub fn startpos() -> Board {
+        Board::from_fen(STARTPOS_FEN).expect("la FEN de la position initiale est valide")
+    }
+
+    // --- Accesseurs --------------------------------------------------------
+
+    #[inline]
+    pub fn side_to_move(&self) -> Color {
+        self.side_to_move
+    }
+
+    #[inline]
+    pub fn castling_rights(&self) -> CastlingRights {
+        self.castling
+    }
+
+    #[inline]
+    pub fn ep_square(&self) -> Option<Square> {
+        self.ep_square
+    }
+
+    #[inline]
+    pub fn halfmove_clock(&self) -> u32 {
+        self.halfmove_clock
+    }
+
+    #[inline]
+    pub fn fullmove_number(&self) -> u32 {
+        self.fullmove_number
+    }
+
+    /// Hash Zobrist de la position.
+    #[inline]
+    pub fn hash(&self) -> u64 {
+        self.hash
+    }
+
+    /// Pièce posée sur `sq`, s'il y en a une.
+    #[inline]
+    pub fn piece_on(&self, sq: Square) -> Option<Piece> {
+        self.mailbox[sq.index()]
+    }
+
+    /// Pièces d'un type donné, des deux couleurs.
+    #[inline]
+    pub fn pieces(&self, kind: PieceType) -> Bitboard {
+        self.pieces[kind.index()]
+    }
+
+    /// Toutes les pièces d'une couleur.
+    #[inline]
+    pub fn colors(&self, color: Color) -> Bitboard {
+        self.colors[color.index()]
+    }
+
+    /// Pièces d'une couleur et d'un type donnés.
+    #[inline]
+    pub fn colored_pieces(&self, color: Color, kind: PieceType) -> Bitboard {
+        self.pieces[kind.index()] & self.colors[color.index()]
+    }
+
+    /// Toutes les cases occupées.
+    #[inline]
+    pub fn occupied(&self) -> Bitboard {
+        self.colors[0] | self.colors[1]
+    }
+
+    /// Case du roi de `color`.
+    #[inline]
+    pub fn king_square(&self, color: Color) -> Square {
+        lsb(self.colored_pieces(color, PieceType::King))
+    }
+
+    // --- Attaques ----------------------------------------------------------
+
+    /// Toutes les pièces, des deux camps, qui attaquent `sq` quand les cases
+    /// occupées sont `occupied`. L'occupation est un paramètre (et non celle du
+    /// plateau) pour pouvoir simuler un coup, comme pour la prise en passant.
+    #[inline]
+    pub fn attackers_to(&self, sq: Square, occupied: Bitboard) -> Bitboard {
+        let queens = self.pieces(PieceType::Queen);
+        // Un pion noir attaque `sq` s'il se trouve sur une case qu'attaquerait
+        // un pion blanc posé en `sq`, et réciproquement.
+        (pawn_attacks(Color::White, sq) & self.colored_pieces(Color::Black, PieceType::Pawn))
+            | (pawn_attacks(Color::Black, sq) & self.colored_pieces(Color::White, PieceType::Pawn))
+            | (knight_attacks(sq) & self.pieces(PieceType::Knight))
+            | (king_attacks(sq) & self.pieces(PieceType::King))
+            | (bishop_attacks(sq, occupied) & (self.pieces(PieceType::Bishop) | queens))
+            | (rook_attacks(sq, occupied) & (self.pieces(PieceType::Rook) | queens))
+    }
+
+    /// Vrai si `sq` est attaquée par une pièce du camp `by`, avec l'occupation
+    /// `occupied`. Les tests les moins coûteux sont faits en premier.
+    #[inline]
+    pub fn is_attacked_by(&self, sq: Square, by: Color, occupied: Bitboard) -> bool {
+        let attackers = self.colors(by);
+        let queens = self.pieces(PieceType::Queen);
+        (pawn_attacks(!by, sq) & self.pieces(PieceType::Pawn) & attackers) != 0
+            || (knight_attacks(sq) & self.pieces(PieceType::Knight) & attackers) != 0
+            || (king_attacks(sq) & self.pieces(PieceType::King) & attackers) != 0
+            || (bishop_attacks(sq, occupied)
+                & (self.pieces(PieceType::Bishop) | queens)
+                & attackers)
+                != 0
+            || (rook_attacks(sq, occupied) & (self.pieces(PieceType::Rook) | queens) & attackers)
+                != 0
+    }
+
+    /// Pièces adverses qui mettent en échec le roi du camp au trait.
+    pub fn checkers(&self) -> Bitboard {
+        let us = self.side_to_move;
+        self.attackers_to(self.king_square(us), self.occupied()) & self.colors(!us)
+    }
+
+    /// Vrai si le camp au trait est en échec.
+    pub fn in_check(&self) -> bool {
+        let us = self.side_to_move;
+        self.is_attacked_by(self.king_square(us), !us, self.occupied())
+    }
+
+    /// Hash Zobrist recalculé entièrement. Le hash courant est maintenu
+    /// incrémentalement ; les deux doivent toujours coïncider.
+    pub fn compute_hash(&self) -> u64 {
+        let mut hash = 0;
+        for sq in squares(self.occupied()) {
+            if let Some(piece) = self.piece_on(sq) {
+                hash ^= zobrist::piece_key(piece, sq);
+            }
+        }
+        hash ^= zobrist::castling_key(self.castling);
+        if let Some(ep) = self.ep_square {
+            hash ^= zobrist::en_passant_key(ep);
+        }
+        if self.side_to_move == Color::Black {
+            hash ^= zobrist::side_key();
+        }
+        hash
+    }
+
+    // --- Modifications élémentaires (le hash n'est pas mis à jour) ---------
+
+    #[inline]
+    fn add_piece(&mut self, piece: Piece, sq: Square) {
+        debug_assert!(self.mailbox[sq.index()].is_none(), "case {sq} déjà occupée");
+        let bb = sq.bb();
+        self.pieces[piece.kind.index()] |= bb;
+        self.colors[piece.color.index()] |= bb;
+        self.mailbox[sq.index()] = Some(piece);
+    }
+
+    #[inline]
+    fn remove_piece(&mut self, sq: Square) -> Piece {
+        let piece = self.mailbox[sq.index()]
+            .take()
+            .expect("remove_piece : case vide");
+        let bb = sq.bb();
+        self.pieces[piece.kind.index()] ^= bb;
+        self.colors[piece.color.index()] ^= bb;
+        piece
+    }
+
+    #[inline]
+    fn move_piece(&mut self, from: Square, to: Square) -> Piece {
+        debug_assert!(self.mailbox[to.index()].is_none(), "case {to} déjà occupée");
+        let piece = self.mailbox[from.index()]
+            .take()
+            .expect("move_piece : case de départ vide");
+        let bb = from.bb() | to.bb();
+        self.pieces[piece.kind.index()] ^= bb;
+        self.colors[piece.color.index()] ^= bb;
+        self.mailbox[to.index()] = Some(piece);
+        piece
+    }
+}
+
+impl PartialEq for Board {
+    /// Deux plateaux sont égaux s'ils décrivent la même position : pièces,
+    /// trait, roques, prise en passant et compteurs. L'historique des coups
+    /// n'est pas comparé.
+    fn eq(&self, other: &Board) -> bool {
+        self.pieces == other.pieces
+            && self.colors == other.colors
+            && self.mailbox == other.mailbox
+            && self.side_to_move == other.side_to_move
+            && self.castling == other.castling
+            && self.ep_square == other.ep_square
+            && self.halfmove_clock == other.halfmove_clock
+            && self.fullmove_number == other.fullmove_number
+            && self.hash == other.hash
+    }
+}
+
+impl Eq for Board {}
+
+impl Default for Board {
+    fn default() -> Board {
+        Board::startpos()
+    }
+}
+
+impl fmt::Debug for Board {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Board(\"{}\")", self.to_fen())
+    }
+}
+
+impl fmt::Display for Board {
+    /// Diagramme ASCII (blancs en bas), suivi de la FEN et du hash.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const SEPARATOR: &str = "  +---+---+---+---+---+---+---+---+";
+        writeln!(f, "{SEPARATOR}")?;
+        for rank in (0..8).rev() {
+            write!(f, "{} |", rank + 1)?;
+            for file in 0..8 {
+                let c = self
+                    .piece_on(Square::from_coords(file, rank))
+                    .map_or(' ', Piece::to_char);
+                write!(f, " {c} |")?;
+            }
+            writeln!(f)?;
+            writeln!(f, "{SEPARATOR}")?;
+        }
+        writeln!(f, "    a   b   c   d   e   f   g   h")?;
+        writeln!(f)?;
+        writeln!(f, "FEN:  {}", self.to_fen())?;
+        write!(f, "Hash: {:016x}", self.hash)
+    }
+}

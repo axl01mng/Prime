@@ -1,0 +1,236 @@
+//! Exécutable `prime`.
+//!
+//! Sans argument (ou avec `uci`), le moteur dialogue en UCI sur l'entrée et la
+//! sortie standard. Les autres commandes servent au développement : perft
+//! détaillé (« divide »), suite de positions de référence et benchmark.
+
+use std::env;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use prime::board::Board;
+use prime::perft::{divide, perft, REFERENCE_POSITIONS};
+use prime::{uci, ENGINE_NAME, ENGINE_VERSION};
+
+const USAGE: &str = "\
+Usage:
+  prime                        start in UCI mode (default)
+  prime perft <depth> [<fen> | startpos] [moves <move>...]
+                               perft with the node count of each move (divide)
+  prime perft-suite            check the Chess Programming Wiki reference positions
+  prime bench                  perft speed benchmark (nodes per second)
+  prime help                   show this help
+  prime version                show the version
+
+Example:
+  prime perft 4 \"r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1\" moves e1g1";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let rest = args.get(1..).unwrap_or(&[]);
+    match args.first().map(String::as_str) {
+        None | Some("uci") => match uci::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("perft") => cmd_perft(rest),
+        Some("perft-suite") => cmd_perft_suite(),
+        Some("bench") => cmd_bench(),
+        Some("help" | "--help" | "-h") => {
+            println!("{ENGINE_NAME} {ENGINE_VERSION}\n\n{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Some("version" | "--version" | "-V") => {
+            println!("{ENGINE_NAME} {ENGINE_VERSION}");
+            ExitCode::SUCCESS
+        }
+        Some(other) => {
+            eprintln!("error: unknown command '{other}'\n\n{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// `prime perft <depth> [<fen> | startpos] [moves <move>...]`
+fn cmd_perft(args: &[String]) -> ExitCode {
+    let Some(depth) = args.first().and_then(|arg| arg.parse::<u32>().ok()) else {
+        eprintln!("usage: prime perft <depth> [<fen> | startpos] [moves <move>...]");
+        return ExitCode::from(2);
+    };
+    let mut board = match position_from_args(&args[1..]) {
+        Ok(board) => board,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    prime::init();
+    println!("{board}\n");
+
+    let start = Instant::now();
+    let mut lines: Vec<(String, u64)> = if depth == 0 {
+        Vec::new()
+    } else {
+        divide(&mut board, depth)
+            .into_iter()
+            .map(|(mv, nodes)| (mv.to_string(), nodes))
+            .collect()
+    };
+    let elapsed = start.elapsed();
+    lines.sort();
+
+    for (mv, nodes) in &lines {
+        println!("{mv}: {nodes}");
+    }
+    let total: u64 = if depth == 0 {
+        1
+    } else {
+        lines.iter().map(|(_, nodes)| nodes).sum()
+    };
+    println!();
+    println!("Moves: {}", lines.len());
+    println!("Nodes searched: {total}");
+    println!(
+        "Time: {:.3} s ({})",
+        elapsed.as_secs_f64(),
+        format_speed(total, elapsed)
+    );
+    ExitCode::SUCCESS
+}
+
+/// Position décrite par `[<fen> | startpos] [moves <move>...]`. La FEN peut
+/// être passée en un seul argument (entre guillemets) ou en plusieurs.
+fn position_from_args(args: &[String]) -> Result<Board, String> {
+    let split = args
+        .iter()
+        .position(|arg| arg == "moves")
+        .unwrap_or(args.len());
+    let (position, moves) = args.split_at(split);
+    let words = position.join(" ");
+    let fen = words.trim();
+    let fen = fen.strip_prefix("fen ").unwrap_or(fen);
+    let mut board = if fen.is_empty() || fen == "startpos" {
+        Board::startpos()
+    } else {
+        Board::from_fen(fen).map_err(|err| err.to_string())?
+    };
+    // `moves` commence par le mot-clé lui-même, s'il est présent.
+    for text in moves.iter().skip(1) {
+        let mv = board
+            .parse_uci_move(text)
+            .ok_or_else(|| format!("illegal move '{text}' in position {}", board.to_fen()))?;
+        board.make_move(mv);
+    }
+    Ok(board)
+}
+
+/// `prime perft-suite` : compare perft aux valeurs du Chess Programming Wiki,
+/// à chaque profondeur.
+fn cmd_perft_suite() -> ExitCode {
+    prime::init();
+
+    let start = Instant::now();
+    let mut checks = 0;
+    let mut failures = 0;
+    for position in REFERENCE_POSITIONS {
+        println!("{}: {}", position.name, position.fen);
+        let mut board = Board::from_fen(position.fen).expect("FEN de référence valide");
+        for (depth, &expected) in (1..).zip(position.expected) {
+            let start = Instant::now();
+            let nodes = perft(&mut board, depth);
+            let elapsed = start.elapsed();
+            checks += 1;
+            let status = if nodes == expected {
+                "ok"
+            } else {
+                failures += 1;
+                "FAIL"
+            };
+            println!(
+                "  depth {depth}: expected {expected:>11}  got {nodes:>11}  {status:<4} {:>8.3} s",
+                elapsed.as_secs_f64()
+            );
+        }
+    }
+
+    println!();
+    if failures == 0 {
+        println!(
+            "All {checks} checks passed in {:.1} s.",
+            start.elapsed().as_secs_f64()
+        );
+        ExitCode::SUCCESS
+    } else {
+        println!("{failures} of {checks} checks FAILED.");
+        ExitCode::FAILURE
+    }
+}
+
+/// `prime bench` : vitesse de perft sur les positions de référence.
+fn cmd_bench() -> ExitCode {
+    prime::init();
+    println!("{ENGINE_NAME} {ENGINE_VERSION} perft benchmark (leaf moves counted without being played)\n");
+    println!(
+        "{:<20} {:>5} {:>12} {:>9} {:>12}  check",
+        "position", "depth", "nodes", "time (s)", "speed"
+    );
+
+    let mut total_nodes = 0;
+    let mut total_time = Duration::ZERO;
+    let mut all_ok = true;
+    for position in REFERENCE_POSITIONS {
+        let depth = position.bench_depth;
+        let mut board = Board::from_fen(position.fen).expect("FEN de référence valide");
+        let start = Instant::now();
+        let nodes = perft(&mut board, depth);
+        let elapsed = start.elapsed();
+        let ok = nodes == position.expected[depth as usize - 1];
+        all_ok &= ok;
+        total_nodes += nodes;
+        total_time += elapsed;
+        println!(
+            "{:<20} {:>5} {:>12} {:>9.3} {:>12}  {}",
+            position.name,
+            depth,
+            nodes,
+            elapsed.as_secs_f64(),
+            format_speed(nodes, elapsed),
+            if ok { "ok" } else { "MISMATCH" }
+        );
+    }
+    println!("{}", "-".repeat(70));
+    println!(
+        "{:<20} {:>5} {:>12} {:>9.3} {:>12}",
+        "total",
+        "",
+        total_nodes,
+        total_time.as_secs_f64(),
+        format_speed(total_nodes, total_time)
+    );
+
+    if all_ok {
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("error: some node counts differ from the reference values");
+        ExitCode::FAILURE
+    }
+}
+
+/// Vitesse lisible, par exemple « 152.3 Mnps ».
+fn format_speed(nodes: u64, elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs_f64();
+    if seconds <= 0.0 {
+        return "-".to_string();
+    }
+    let nps = nodes as f64 / seconds;
+    if nps >= 1e6 {
+        format!("{:.1} Mnps", nps / 1e6)
+    } else if nps >= 1e3 {
+        format!("{:.1} knps", nps / 1e3)
+    } else {
+        format!("{nps:.0} nps")
+    }
+}
