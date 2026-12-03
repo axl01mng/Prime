@@ -83,26 +83,8 @@ fn cmd_search(args: &[String]) -> ExitCode {
     prime::init();
     println!("{board}\n");
 
-    let mut searcher = Searcher::new();
-    let start = Instant::now();
-    let result = searcher.search(&mut board, depth);
-    let elapsed = start.elapsed();
-
-    // Pas de champ `pv` quand il n'y a aucun coup (mat ou pat).
-    let pv: String = result.pv.iter().map(|mv| format!(" {mv}")).collect();
-    let pv = if pv.is_empty() {
-        pv
-    } else {
-        format!(" pv{pv}")
-    };
-    println!(
-        "info depth {} score {} nodes {} nps {} time {}{pv}",
-        result.depth,
-        UciScore(result.score),
-        result.nodes,
-        nodes_per_second(result.nodes, elapsed),
-        elapsed.as_millis(),
-    );
+    let result = Searcher::new().search(&mut board, depth);
+    println!("{}", result.uci_info());
     match result.best_move {
         Some(mv) => println!("bestmove {mv}"),
         None => println!("bestmove (none)"),
@@ -382,16 +364,6 @@ fn bench_perft() -> ExitCode {
     } else {
         eprintln!("error: some node counts differ from the reference values");
         ExitCode::FAILURE
-    }
-}
-
-/// Nœuds par seconde, arrondis à l'entier (format UCI).
-fn nodes_per_second(nodes: u64, elapsed: Duration) -> u64 {
-    let seconds = elapsed.as_secs_f64();
-    if seconds <= 0.0 {
-        0
-    } else {
-        (nodes as f64 / seconds) as u64
     }
 }
 

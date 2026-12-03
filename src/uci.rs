@@ -1,71 +1,759 @@
 //! Protocole UCI (Universal Chess Interface).
 //!
-//! Version 0.1 : seules les commandes d'identification et de synchronisation
-//! sont gérées (`uci`, `isready`, `ucinewgame`, `quit`). `position`, `go` et
-//! `stop` arriveront avec la recherche, en v0.3.
+//! Le moteur lit les commandes de l'interface graphique sur l'entrée standard
+//! et répond sur la sortie standard. La recherche tourne dans un fil
+//! d'exécution à part : pendant qu'elle cherche, le moteur continue de lire les
+//! commandes. Il peut ainsi répondre à `isready` ou s'arrêter sur `stop`.
+//!
+//! | commande | effet |
+//! |----------|-------|
+//! | `uci` | identification, options, puis `uciok` |
+//! | `isready` | `readyok`, immédiatement, même pendant une recherche |
+//! | `setoption name <nom> [value <valeur>]` | règle une option |
+//! | `ucinewgame` | nouvelle partie |
+//! | `position (startpos \| fen <fen>) [moves <coup>...]` | fixe la position |
+//! | `go [<paramètre>...]` | lance la recherche (voir [`GoCommand`]) |
+//! | `stop` | arrête la recherche, qui donne aussitôt son meilleur coup |
+//! | `quit` | quitte le programme |
+//! | `d` | hors norme : affiche la position courante |
+//!
+//! `debug`, `register` et `ponderhit` sont acceptés et sans effet : Prime ne
+//! réfléchit pas pendant le temps de l'adversaire (« ponder ») et ne déclare
+//! donc pas l'option `Ponder`.
+//!
+//! La seule option est `Move Overhead` : le temps (en millisecondes) réservé à
+//! chaque coup pour la latence entre le moteur et l'interface.
 
 use std::io::{self, BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
+use crate::board::Board;
+use crate::search::{Limits, SearchResult, Searcher, MAX_DEPTH};
+use crate::timeman::{clock_budget, movetime_budget};
+use crate::types::Color;
 use crate::{ENGINE_AUTHOR, ENGINE_NAME, ENGINE_VERSION};
 
-/// Boucle principale : lit les commandes sur l'entrée standard jusqu'à `quit`
-/// ou la fin de l'entrée.
+/// Valeur par défaut de l'option `Move Overhead`, en millisecondes.
+const DEFAULT_MOVE_OVERHEAD: u64 = 30;
+
+/// Valeur maximale de l'option `Move Overhead`, en millisecondes.
+const MAX_MOVE_OVERHEAD: u64 = 5_000;
+
+/// Boucle principale : lit les commandes sur l'entrée standard jusqu'à `quit`.
+///
+/// Si l'entrée se termine sans `quit` (commandes envoyées par un script), une
+/// recherche limitée en cours va à son terme et donne son coup ; une recherche
+/// infinie est arrêtée.
 pub fn run() -> io::Result<()> {
-    let stdin = io::stdin();
-    let mut stdout = io::stdout().lock();
-    for line in stdin.lock().lines() {
-        if !handle_command(&line?, &mut stdout)? {
-            break;
+    let mut engine = UciEngine::new(io::stdout());
+    for line in io::stdin().lock().lines() {
+        if !engine.handle(&line?) {
+            return Ok(());
         }
     }
+    engine.finish();
     Ok(())
 }
 
-/// Traite une ligne de commande UCI et écrit la réponse dans `out`.
-/// Renvoie `false` quand le moteur doit s'arrêter.
-pub fn handle_command(line: &str, out: &mut impl Write) -> io::Result<bool> {
-    let mut tokens = line.split_whitespace();
-    match tokens.next() {
-        Some("uci") => {
-            writeln!(out, "id name {ENGINE_NAME} {ENGINE_VERSION}")?;
-            writeln!(out, "id author {ENGINE_AUTHOR}")?;
-            writeln!(out, "uciok")?;
+/// Écrit une ligne et vide le tampon, pour que l'interface la reçoive tout de
+/// suite. Une erreur d'écriture signifie que l'interface a fermé la sortie :
+/// il n'y a alors plus personne à prévenir, elle est ignorée.
+fn send<W: Write>(out: &Mutex<W>, line: &str) {
+    let mut out = out.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+/// Paramètres de la commande `go`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GoCommand {
+    /// `searchmoves <coup>...` : coups à examiner à la racine.
+    pub search_moves: Vec<String>,
+    /// `wtime`, `btime` : temps restant à la pendule de chaque camp.
+    pub white_time: Option<Duration>,
+    pub black_time: Option<Duration>,
+    /// `winc`, `binc` : incrément par coup de chaque camp.
+    pub white_increment: Option<Duration>,
+    pub black_increment: Option<Duration>,
+    /// `movestogo` : coups à jouer avant le prochain contrôle de temps.
+    pub moves_to_go: Option<u32>,
+    /// `depth` : profondeur maximale, en demi-coups.
+    pub depth: Option<u32>,
+    /// `nodes` : nombre maximal de nœuds.
+    pub nodes: Option<u64>,
+    /// `mate` : chercher un mat en ce nombre de coups.
+    pub mate: Option<u32>,
+    /// `movetime` : temps exact à consacrer au coup.
+    pub move_time: Option<Duration>,
+    /// `infinite` : chercher jusqu'à `stop`.
+    pub infinite: bool,
+}
+
+impl GoCommand {
+    /// Lit les paramètres qui suivent `go`. `ponder` est accepté et ignoré.
+    pub fn parse(args: &str) -> Result<GoCommand, String> {
+        const KEYWORDS: [&str; 12] = [
+            "searchmoves",
+            "ponder",
+            "wtime",
+            "btime",
+            "winc",
+            "binc",
+            "movestogo",
+            "depth",
+            "nodes",
+            "mate",
+            "movetime",
+            "infinite",
+        ];
+
+        let mut go = GoCommand::default();
+        let mut tokens = args.split_whitespace().peekable();
+        while let Some(keyword) = tokens.next() {
+            let mut value = || {
+                tokens
+                    .next()
+                    .ok_or_else(|| format!("missing value after '{keyword}'"))
+            };
+            match keyword {
+                "searchmoves" => {
+                    while let Some(mv) = tokens.next_if(|token| !KEYWORDS.contains(token)) {
+                        go.search_moves.push(mv.to_string());
+                    }
+                }
+                "ponder" => {}
+                "infinite" => go.infinite = true,
+                "wtime" => go.white_time = Some(parse_millis(keyword, value()?)?),
+                "btime" => go.black_time = Some(parse_millis(keyword, value()?)?),
+                "winc" => go.white_increment = Some(parse_millis(keyword, value()?)?),
+                "binc" => go.black_increment = Some(parse_millis(keyword, value()?)?),
+                "movetime" => go.move_time = Some(parse_millis(keyword, value()?)?),
+                "movestogo" => go.moves_to_go = Some(parse_number(keyword, value()?)?),
+                "depth" => go.depth = Some(parse_number(keyword, value()?)?),
+                "nodes" => go.nodes = Some(parse_number(keyword, value()?)?),
+                "mate" => go.mate = Some(parse_number(keyword, value()?)?),
+                other => return Err(format!("unknown go parameter '{other}'")),
+            }
         }
-        Some("isready") => writeln!(out, "readyok")?,
-        Some("ucinewgame") => {}
-        Some("quit") => return Ok(false),
-        Some(command) => writeln!(out, "info string unknown command: {command}")?,
-        None => {}
+        Ok(go)
     }
-    out.flush()?;
-    Ok(true)
+
+    /// Vrai si la commande ne fixe aucune limite : la recherche dure alors
+    /// jusqu'à `stop`, comme avec `infinite`.
+    fn is_unlimited(&self) -> bool {
+        self.white_time.is_none()
+            && self.black_time.is_none()
+            && self.move_time.is_none()
+            && self.depth.is_none()
+            && self.nodes.is_none()
+            && self.mate.is_none()
+    }
+}
+
+/// Durée en millisecondes. Certaines interfaces envoient un temps négatif
+/// quand la pendule est dépassée : il compte pour zéro.
+fn parse_millis(keyword: &str, text: &str) -> Result<Duration, String> {
+    let millis: i64 = parse_number(keyword, text)?;
+    Ok(Duration::from_millis(millis.max(0) as u64))
+}
+
+fn parse_number<T: std::str::FromStr>(keyword: &str, text: &str) -> Result<T, String> {
+    text.parse()
+        .map_err(|_| format!("invalid value '{text}' for '{keyword}'"))
+}
+
+/// Recherche en cours dans son fil d'exécution.
+struct RunningSearch {
+    /// Le fil rend le moteur de recherche quand il se termine.
+    handle: JoinHandle<Searcher>,
+    /// Recherche infinie : elle ne donne son coup qu'après `stop`.
+    infinite: bool,
+}
+
+/// État du moteur entre deux commandes UCI. Les réponses sont écrites dans
+/// `W` (la sortie standard, ou un tampon dans les tests).
+pub struct UciEngine<W: Write + Send + 'static> {
+    out: Arc<Mutex<W>>,
+    board: Board,
+    move_overhead: Duration,
+    /// Moteur de recherche au repos ; pendant une recherche, il est prêté au
+    /// fil de recherche, qui le rend en se terminant.
+    searcher: Option<Searcher>,
+    /// Ordre d'arrêt du moteur de recherche.
+    stop: Arc<AtomicBool>,
+    search: Option<RunningSearch>,
+}
+
+impl<W: Write + Send + 'static> UciEngine<W> {
+    pub fn new(out: W) -> UciEngine<W> {
+        let searcher = Searcher::new();
+        UciEngine {
+            out: Arc::new(Mutex::new(out)),
+            board: Board::startpos(),
+            move_overhead: Duration::from_millis(DEFAULT_MOVE_OVERHEAD),
+            stop: searcher.stop_flag(),
+            searcher: Some(searcher),
+            search: None,
+        }
+    }
+
+    /// Traite une ligne de commande. Renvoie `false` après `quit`.
+    pub fn handle(&mut self, line: &str) -> bool {
+        let line = line.trim();
+        let (command, args) = line
+            .split_once(char::is_whitespace)
+            .map_or((line, ""), |(command, args)| (command, args.trim()));
+        match command {
+            "uci" => self.cmd_uci(),
+            "isready" => self.send("readyok"),
+            "setoption" => self.cmd_setoption(args),
+            "ucinewgame" => {
+                self.stop_search();
+                self.board = Board::startpos();
+            }
+            "position" => self.cmd_position(args),
+            "go" => self.cmd_go(args),
+            "stop" => self.stop_search(),
+            "quit" => {
+                self.stop_search();
+                return false;
+            }
+            "d" => self.send(&self.board.to_string()),
+            "debug" | "register" | "ponderhit" | "" => {}
+            other => self.send(&format!("info string unknown command: {other}")),
+        }
+        true
+    }
+
+    /// Attend la fin de la recherche en cours, sauf si elle est infinie :
+    /// elle est alors arrêtée. Dans les deux cas, son coup est donné.
+    pub fn finish(&mut self) {
+        if let Some(search) = self.search.take() {
+            if search.infinite {
+                self.stop.store(true, Ordering::SeqCst);
+            }
+            self.join(search);
+        }
+    }
+
+    fn send(&self, line: &str) {
+        send(&self.out, line);
+    }
+
+    fn cmd_uci(&self) {
+        self.send(&format!("id name {ENGINE_NAME} {ENGINE_VERSION}"));
+        self.send(&format!("id author {ENGINE_AUTHOR}"));
+        self.send(&format!(
+            "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD} min 0 max {MAX_MOVE_OVERHEAD}"
+        ));
+        self.send("uciok");
+    }
+
+    /// `setoption name <nom> [value <valeur>]` ; le nom peut contenir des
+    /// espaces et ne tient pas compte de la casse.
+    fn cmd_setoption(&mut self, args: &str) {
+        let Some(rest) = args.strip_prefix("name") else {
+            self.send("info string expected: setoption name <name> [value <value>]");
+            return;
+        };
+        let (name, value) = match rest.split_once(" value ") {
+            Some((name, value)) => (name.trim(), Some(value.trim())),
+            None => (rest.trim(), None),
+        };
+        if name.eq_ignore_ascii_case("Move Overhead") {
+            match value.and_then(|value| value.parse::<u64>().ok()) {
+                Some(millis) if millis <= MAX_MOVE_OVERHEAD => {
+                    self.move_overhead = Duration::from_millis(millis);
+                }
+                _ => self.send(&format!(
+                    "info string invalid value for Move Overhead (0 to {MAX_MOVE_OVERHEAD} ms)"
+                )),
+            }
+        } else {
+            self.send(&format!("info string unknown option: {name}"));
+        }
+    }
+
+    /// `position (startpos | fen <fen>) [moves <coup>...]`. Une FEN invalide
+    /// laisse la position inchangée ; un coup illégal est signalé, et la
+    /// position s'arrête au coup précédent.
+    fn cmd_position(&mut self, args: &str) {
+        let tokens: Vec<&str> = args.split_whitespace().collect();
+        let split = tokens
+            .iter()
+            .position(|&token| token == "moves")
+            .unwrap_or(tokens.len());
+        let (setup, moves) = (&tokens[..split], tokens.get(split + 1..).unwrap_or(&[]));
+
+        let mut board = match setup {
+            ["startpos"] => Board::startpos(),
+            ["fen", fen @ ..] => match Board::from_fen(&fen.join(" ")) {
+                Ok(board) => board,
+                Err(err) => {
+                    self.send(&format!("info string invalid FEN: {err}"));
+                    return;
+                }
+            },
+            _ => {
+                self.send("info string expected: position (startpos | fen <fen>) [moves ...]");
+                return;
+            }
+        };
+        for &text in moves {
+            match board.parse_uci_move(text) {
+                Some(mv) => board.make_move(mv),
+                None => {
+                    self.send(&format!(
+                        "info string illegal move '{text}' in position {}: \
+                         this move and the following ones are ignored",
+                        board.to_fen()
+                    ));
+                    break;
+                }
+            }
+        }
+        self.board = board;
+    }
+
+    /// `go` : lance la recherche dans un fil d'exécution à part.
+    fn cmd_go(&mut self, args: &str) {
+        let go = match GoCommand::parse(args) {
+            Ok(go) => go,
+            Err(err) => {
+                self.send(&format!("info string {err}"));
+                return;
+            }
+        };
+        // Une recherche précédente non arrêtée donne son coup d'abord.
+        self.stop_search();
+
+        let limits = self.limits(&go);
+        let infinite = go.infinite || go.is_unlimited();
+        let mut searcher = self.searcher.take().expect("moteur de recherche au repos");
+        let mut board = self.board.clone();
+        let out = Arc::clone(&self.out);
+        let stop = Arc::clone(&self.stop);
+        stop.store(false, Ordering::SeqCst);
+
+        let handle = thread::Builder::new()
+            .name("search".to_string())
+            .spawn(move || {
+                let result = searcher.think(&mut board, &limits, |result| {
+                    send(&out, &result.uci_info());
+                });
+                // En recherche infinie, le coup ne doit être donné qu'après
+                // `stop`, même si la recherche s'est terminée avant (mat).
+                while infinite && !stop.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                send(&out, &bestmove_line(&result));
+                searcher
+            })
+            .expect("création du fil de recherche");
+        self.search = Some(RunningSearch { handle, infinite });
+    }
+
+    /// Traduit les paramètres de `go` en limites de recherche.
+    fn limits(&self, go: &GoCommand) -> Limits {
+        let mut limits = Limits {
+            depth: go.depth,
+            nodes: go.nodes,
+            ..Limits::default()
+        };
+        if let Some(mate) = go.mate {
+            // Un mat en n coups se joue en 2n - 1 demi-coups.
+            let plies = mate.clamp(1, (MAX_DEPTH + 1) / 2) * 2 - 1;
+            limits.depth = Some(limits.depth.map_or(plies, |depth| depth.min(plies)));
+        }
+
+        let (time, increment) = match self.board.side_to_move() {
+            Color::White => (go.white_time, go.white_increment),
+            Color::Black => (go.black_time, go.black_increment),
+        };
+        let clock = time.map(|time| {
+            clock_budget(
+                time,
+                increment.unwrap_or_default(),
+                go.moves_to_go,
+                self.move_overhead,
+            )
+        });
+        let fixed = go
+            .move_time
+            .map(|move_time| movetime_budget(move_time, self.move_overhead));
+        let budget = match (clock, fixed) {
+            (Some(clock), Some(fixed)) => Some(clock.min(fixed)),
+            (clock, fixed) => clock.or(fixed),
+        };
+        limits.soft_time = budget.map(|budget| budget.soft);
+        limits.hard_time = budget.map(|budget| budget.hard);
+
+        for text in &go.search_moves {
+            match self.board.parse_uci_move(text) {
+                Some(mv) => limits.search_moves.push(mv),
+                None => self.send(&format!(
+                    "info string searchmoves: illegal move '{text}' ignored"
+                )),
+            }
+        }
+        limits
+    }
+
+    /// Arrête la recherche en cours, s'il y en a une, et attend son coup.
+    fn stop_search(&mut self) {
+        if let Some(search) = self.search.take() {
+            self.stop.store(true, Ordering::SeqCst);
+            self.join(search);
+        }
+    }
+
+    /// Attend la fin du fil de recherche et récupère le moteur de recherche.
+    fn join(&mut self, search: RunningSearch) {
+        let searcher = match search.handle.join() {
+            Ok(searcher) => searcher,
+            Err(_) => {
+                // Le fil a paniqué (impossible en version optimisée, où une
+                // panique arrête le programme) : on repart d'un moteur neuf.
+                let searcher = Searcher::new();
+                self.stop = searcher.stop_flag();
+                searcher
+            }
+        };
+        self.searcher = Some(searcher);
+    }
+}
+
+impl<W: Write + Send + 'static> Drop for UciEngine<W> {
+    /// Un moteur détruit n'abandonne pas de fil de recherche derrière lui.
+    fn drop(&mut self) {
+        self.stop_search();
+    }
+}
+
+/// Ligne `bestmove` ; `bestmove (none)` s'il n'y a aucun coup légal.
+fn bestmove_line(result: &SearchResult) -> String {
+    match result.best_move {
+        Some(mv) => format!("bestmove {mv}"),
+        None => "bestmove (none)".to_string(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
-    fn respond(line: &str) -> (String, bool) {
-        let mut out = Vec::new();
-        let keep_running = handle_command(line, &mut out).unwrap();
-        (String::from_utf8(out).unwrap(), keep_running)
+    /// Sortie partagée entre le moteur (et son fil de recherche) et le test.
+    #[derive(Clone, Default)]
+    struct Output(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Output {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Output {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+
+        fn lines(&self) -> Vec<String> {
+            self.text().lines().map(str::to_string).collect()
+        }
+
+        fn clear(&self) {
+            self.0.lock().unwrap().clear();
+        }
+    }
+
+    fn engine() -> (UciEngine<Output>, Output) {
+        let output = Output::default();
+        (UciEngine::new(output.clone()), output)
+    }
+
+    /// Envoie les commandes, attend la fin de la recherche et renvoie la
+    /// sortie produite.
+    fn run(commands: &[&str]) -> Vec<String> {
+        let (mut engine, output) = engine();
+        for command in commands {
+            assert!(engine.handle(command), "{command}");
+        }
+        engine.finish();
+        output.lines()
+    }
+
+    fn bestmove(lines: &[String]) -> String {
+        let found: Vec<&String> = lines.iter().filter(|l| l.starts_with("bestmove")).collect();
+        assert_eq!(found.len(), 1, "un seul bestmove attendu : {lines:#?}");
+        found[0]["bestmove ".len()..].to_string()
+    }
+
+    fn fen_after(commands: &[&str]) -> String {
+        let mut commands = commands.to_vec();
+        commands.push("d");
+        let lines = run(&commands);
+        lines
+            .iter()
+            .find_map(|line| line.strip_prefix("FEN:  "))
+            .expect("la commande d affiche la FEN")
+            .to_string()
     }
 
     #[test]
-    fn uci_identifies_the_engine() {
-        let (output, keep_running) = respond("uci");
-        assert!(keep_running);
+    fn uci_identifies_the_engine_and_its_options() {
         assert_eq!(
-            output,
-            format!("id name Prime {ENGINE_VERSION}\nid author {ENGINE_AUTHOR}\nuciok\n")
+            run(&["uci"]),
+            [
+                format!("id name Prime {ENGINE_VERSION}"),
+                format!("id author {ENGINE_AUTHOR}"),
+                "option name Move Overhead type spin default 30 min 0 max 5000".to_string(),
+                "uciok".to_string(),
+            ]
         );
     }
 
     #[test]
-    fn isready_ucinewgame_and_quit() {
-        assert_eq!(respond("isready"), ("readyok\n".to_string(), true));
-        assert_eq!(respond("  ucinewgame  "), (String::new(), true));
-        assert_eq!(respond(""), (String::new(), true));
-        assert!(!respond("quit").1);
+    fn isready_and_silent_commands() {
+        assert_eq!(
+            run(&["isready", "  ucinewgame  ", "", "debug on", "ponderhit"]),
+            ["readyok"]
+        );
+        assert_eq!(run(&["foo bar"]), ["info string unknown command: foo"]);
+        let (mut engine, _) = engine();
+        assert!(!engine.handle("quit"));
+    }
+
+    #[test]
+    fn position_startpos_and_fen_with_moves() {
+        assert_eq!(
+            fen_after(&["position startpos moves e2e4 e7e5 g1f3"]),
+            "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2"
+        );
+        assert_eq!(
+            fen_after(&["position fen 4k3/8/8/8/8/8/4P3/4K3 w - - 0 1 moves e2e4 e8d7"]),
+            "8/3k4/8/8/4P3/8/8/4K3 w - - 1 2"
+        );
+        // Une nouvelle partie revient à la position initiale.
+        assert_eq!(
+            fen_after(&["position startpos moves e2e4", "ucinewgame"]),
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+        );
+    }
+
+    #[test]
+    fn position_errors_are_reported() {
+        // Coup illégal : la position s'arrête au coup précédent.
+        let lines = run(&["position startpos moves e2e4 e2e4 e7e5", "d"]);
+        assert!(
+            lines[0].starts_with("info string illegal move 'e2e4'"),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line
+                    == "FEN:  rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
+        );
+        // FEN invalide : la position ne change pas.
+        let lines = run(&[
+            "position startpos moves d2d4",
+            "position fen 8/8/8 w - - 0 1",
+            "d",
+        ]);
+        assert!(lines[0].starts_with("info string invalid FEN"), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("3P4/8/PPP1PPPP")));
+        let lines = run(&["position"]);
+        assert!(lines[0].starts_with("info string expected"), "{lines:?}");
+    }
+
+    #[test]
+    fn go_depth_reports_every_depth_then_the_best_move() {
+        let lines = run(&["position startpos", "go depth 4"]);
+        for depth in 1..=4 {
+            let prefix = format!("info depth {depth} score ");
+            assert!(
+                lines.iter().any(|line| line.starts_with(&prefix)),
+                "{lines:#?}"
+            );
+        }
+        assert!(!lines.iter().any(|line| line.starts_with("info depth 5")));
+        let mv = bestmove(&lines);
+        assert!(Board::startpos().parse_uci_move(&mv).is_some(), "{mv}");
+        // Le meilleur coup est le premier coup de la dernière variante.
+        let last_info = lines.iter().rev().find(|l| l.starts_with("info")).unwrap();
+        assert!(last_info.contains(&format!(" pv {mv}")), "{last_info}");
+    }
+
+    #[test]
+    fn go_mate_stops_once_the_mate_is_found() {
+        let lines = run(&["position fen k7/8/2K5/8/8/8/8/7R w - - 0 1", "go mate 2"]);
+        assert!(
+            lines.iter().any(|line| line.contains("score mate 2")),
+            "{lines:#?}"
+        );
+        assert!(!lines.iter().any(|line| line.starts_with("info depth 4")));
+        bestmove(&lines);
+    }
+
+    #[test]
+    fn no_legal_move_gives_bestmove_none() {
+        let lines = run(&[
+            "position fen rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3",
+            "go depth 3",
+        ]);
+        assert!(
+            lines.iter().any(|line| line.contains("score mate 0")),
+            "{lines:#?}"
+        );
+        assert_eq!(bestmove(&lines), "(none)");
+    }
+
+    #[test]
+    fn searchmoves_restricts_the_root() {
+        let lines = run(&["position startpos", "go depth 2 searchmoves a2a3 h2h4"]);
+        let mv = bestmove(&lines);
+        assert!(mv == "a2a3" || mv == "h2h4", "{mv}");
+        // Coups illégaux : signalés, et tous les coups sont examinés.
+        let lines = run(&["position startpos", "go depth 1 searchmoves e2e5"]);
+        assert!(lines[0].contains("illegal move 'e2e5'"), "{lines:?}");
+        bestmove(&lines);
+    }
+
+    #[test]
+    fn go_nodes_and_movetime_are_respected() {
+        let lines = run(&["position startpos", "go nodes 1000"]);
+        // Profondeurs 1 à 3 : 849 nœuds en tout ; la profondeur 4 dépasse.
+        assert!(lines.iter().any(|line| line.starts_with("info depth 3")));
+        assert!(!lines.iter().any(|line| line.starts_with("info depth 4")));
+        bestmove(&lines);
+
+        let start = Instant::now();
+        let lines = run(&[
+            "position fen r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "go movetime 300",
+        ]);
+        let elapsed = start.elapsed();
+        bestmove(&lines);
+        assert!(elapsed < Duration::from_millis(1_500), "{elapsed:?}");
+    }
+
+    #[test]
+    fn go_with_a_clock_answers_in_time() {
+        let start = Instant::now();
+        let lines = run(&[
+            "position startpos moves e2e4",
+            "go wtime 1000 btime 2000 winc 0 binc 0",
+        ]);
+        let elapsed = start.elapsed();
+        bestmove(&lines);
+        // Noirs au trait : 2 s, soit environ 200 ms au plus pour ce coup.
+        assert!(elapsed < Duration::from_millis(1_000), "{elapsed:?}");
+    }
+
+    #[test]
+    fn infinite_search_waits_for_stop() {
+        for go in ["go infinite", "go"] {
+            let (mut engine, output) = engine();
+            engine.handle("position fen k7/8/2K5/8/8/8/8/7R w - - 0 1");
+            engine.handle(go);
+            // Le mat est trouvé presque tout de suite, mais le coup n'est donné
+            // qu'après `stop`. Pendant ce temps, le moteur reste réactif.
+            thread::sleep(Duration::from_millis(100));
+            engine.handle("isready");
+            let lines = output.lines();
+            assert!(lines.iter().any(|line| line == "readyok"));
+            assert!(
+                !lines.iter().any(|line| line.starts_with("bestmove")),
+                "{go}"
+            );
+            engine.handle("stop");
+            assert_eq!(bestmove(&output.lines()), "c6b6", "{go}");
+        }
+    }
+
+    #[test]
+    fn stop_interrupts_a_long_search() {
+        let (mut engine, output) = engine();
+        engine.handle("go infinite");
+        thread::sleep(Duration::from_millis(50));
+        let start = Instant::now();
+        engine.handle("stop");
+        assert!(start.elapsed() < Duration::from_millis(500));
+        bestmove(&output.lines());
+        // Le moteur est prêt pour une nouvelle recherche.
+        output.clear();
+        engine.handle("go depth 2");
+        engine.finish();
+        bestmove(&output.lines());
+    }
+
+    #[test]
+    fn quit_stops_the_search() {
+        let (mut engine, output) = engine();
+        engine.handle("go infinite");
+        assert!(!engine.handle("quit"));
+        bestmove(&output.lines());
+    }
+
+    #[test]
+    fn setoption_move_overhead() {
+        let (mut engine, output) = engine();
+        engine.handle("setoption name Move Overhead value 120");
+        assert_eq!(engine.move_overhead, Duration::from_millis(120));
+        engine.handle("setoption name move overhead value 0");
+        assert_eq!(engine.move_overhead, Duration::ZERO);
+        assert!(output.text().is_empty());
+
+        engine.handle("setoption name Move Overhead value -5");
+        engine.handle("setoption name Hash value 16");
+        engine.handle("setoption Hash");
+        assert_eq!(
+            output.lines(),
+            [
+                "info string invalid value for Move Overhead (0 to 5000 ms)",
+                "info string unknown option: Hash",
+                "info string expected: setoption name <name> [value <value>]",
+            ]
+        );
+        assert_eq!(engine.move_overhead, Duration::ZERO);
+    }
+
+    #[test]
+    fn go_parameters_are_parsed() {
+        let go = GoCommand::parse(
+            "wtime 300000 btime -20 winc 2000 binc 2000 movestogo 40 depth 6 nodes 5000 mate 3 movetime 1000",
+        )
+        .unwrap();
+        assert_eq!(go.white_time, Some(Duration::from_secs(300)));
+        assert_eq!(go.black_time, Some(Duration::ZERO));
+        assert_eq!(go.white_increment, Some(Duration::from_secs(2)));
+        assert_eq!(go.moves_to_go, Some(40));
+        assert_eq!(go.depth, Some(6));
+        assert_eq!(go.nodes, Some(5000));
+        assert_eq!(go.mate, Some(3));
+        assert_eq!(go.move_time, Some(Duration::from_secs(1)));
+        assert!(!go.infinite && !go.is_unlimited());
+
+        let go = GoCommand::parse("searchmoves e2e4 d2d4 infinite").unwrap();
+        assert_eq!(go.search_moves, ["e2e4", "d2d4"]);
+        assert!(go.infinite);
+        assert!(GoCommand::parse("ponder").unwrap().is_unlimited());
+
+        assert!(GoCommand::parse("depth").is_err());
+        assert!(GoCommand::parse("depth x").is_err());
+        assert!(GoCommand::parse("depht 5").is_err());
+        assert_eq!(
+            run(&["go depth"]),
+            ["info string missing value after 'depth'"]
+        );
     }
 }

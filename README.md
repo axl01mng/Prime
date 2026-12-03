@@ -5,7 +5,9 @@ aucune dépendance externe. Il parle le protocole UCI et se construit version
 par version. La v0.1 a posé les fondations : un plateau en bitboards, une
 génération exacte des coups légaux et les outils perft qui le prouvent. La
 v0.2 lui apprend à jouer : Prime évalue une position et cherche le meilleur
-coup avec un négamax à élagage alpha-bêta.
+coup avec un négamax à élagage alpha-bêta. Depuis la v0.3, il parle le
+protocole UCI complet et se branche sur une interface graphique (Arena,
+Cute Chess, BanksiaGUI…) pour jouer des parties à la pendule.
 
 ## Fonctionnalités
 
@@ -38,6 +40,21 @@ coup avec un négamax à élagage alpha-bêta.
   `prime eval` détaille l'évaluation d'une position ; `prime bench` mesure
   aussi la vitesse de la recherche.
 
+### Protocole UCI (v0.3)
+
+- Toutes les commandes : `uci`, `isready`, `setoption`, `ucinewgame`,
+  `position`, `go`, `stop`, `quit`.
+- `go` accepte tous les paramètres de la norme : `wtime`, `btime`, `winc`,
+  `binc`, `movestogo`, `movetime`, `depth`, `nodes`, `mate`, `infinite` et
+  `searchmoves`.
+- La recherche tourne dans un fil d'exécution à part : le moteur répond à
+  `isready` et s'arrête sur `stop` pendant qu'il cherche.
+- Elle cherche à la profondeur 1, puis 2, 3… et joue le coup de la dernière
+  profondeur terminée quand le temps est écoulé ou que `stop` arrive.
+- Gestion du temps pour toutes les cadences (K.O., incrément, nombre de coups
+  imposé), avec l'option `Move Overhead` pour compenser la latence de
+  l'interface.
+
 ## Compiler
 
 Prérequis : Rust stable, installé avec [rustup](https://rustup.rs). Prime est
@@ -58,24 +75,107 @@ uniquement : `RUSTFLAGS="-C target-cpu=native" cargo build --release`.
 
 ## Utilisation
 
+### Dans une interface graphique
+
+Prime se déclare comme n'importe quel moteur UCI : il suffit d'indiquer à
+l'interface le chemin de `prime.exe` et le protocole UCI. Dans Cute Chess, par
+exemple : *Tools → Settings → Engines*, bouton *+*. Dans Arena :
+*Engines → Install New Engine*.
+
 ### Mode UCI
 
-Sans argument, Prime attend des commandes UCI sur l'entrée standard :
+Sans argument, Prime attend des commandes UCI sur l'entrée standard. Par
+exemple (lignes envoyées au moteur, puis ses réponses) :
 
 ```text
 $ prime
 uci
-id name Prime 0.2.0
-id author Axel Besombes
-uciok
 isready
+position startpos moves e2e4 e7e5
+go depth 5
+id name Prime 0.3.0
+id author Axel Besombes
+option name Move Overhead type spin default 30 min 0 max 5000
+uciok
 readyok
-quit
+info depth 1 score cp 50 nodes 30 nps 2013422 time 0 pv b1c3
+info depth 2 score cp 0 nodes 174 nps 1929046 time 0 pv b1c3 b8c6
+info depth 3 score cp 130 nodes 1899 nps 6234405 time 0 pv g1f3 b8c6 f3e5
+info depth 4 score cp -65 nodes 30601 nps 8420980 time 3 pv d1h5 d8f6 b1c3 f6f2
+info depth 5 score cp 130 nodes 177343 nps 8827646 time 20 pv b1c3 b8c6 g1f3 g8f6 f3e5
+bestmove b1c3
 ```
 
-Les commandes `position` et `go`, qui permettent de jouer depuis une interface
-graphique, arrivent en v0.3. En attendant, la recherche s'utilise en ligne de
-commande.
+Une ligne `info` est envoyée à la fin de chaque profondeur : score du point de
+vue du camp au trait, nœuds visités depuis le début (toutes profondeurs
+confondues), vitesse, temps écoulé en millisecondes et variante principale.
+
+| commande | effet |
+|----------|-------|
+| `uci` | identification, options, puis `uciok` |
+| `isready` | `readyok`, immédiatement, même pendant une recherche |
+| `setoption name Move Overhead value <ms>` | marge de temps réservée à chaque coup (30 ms par défaut, de 0 à 5000) |
+| `ucinewgame` | nouvelle partie (retour à la position initiale) |
+| `position startpos [moves <coup>...]` | position initiale, suivie de coups en notation UCI |
+| `position fen <fen> [moves <coup>...]` | position donnée en FEN, suivie de coups |
+| `go <paramètres>` | lance la recherche (voir ci-dessous) |
+| `stop` | arrête la recherche, qui donne aussitôt son meilleur coup |
+| `quit` | quitte le programme |
+| `d` | hors norme : affiche la position courante (diagramme, FEN, hash) |
+
+| paramètre de `go` | effet |
+|-------------------|-------|
+| `wtime <ms>` `btime <ms>` | temps restant aux blancs, aux noirs |
+| `winc <ms>` `binc <ms>` | incrément par coup |
+| `movestogo <n>` | coups à jouer avant le prochain contrôle de temps |
+| `movetime <ms>` | temps exact à consacrer au coup |
+| `depth <n>` | profondeur maximale (demi-coups) |
+| `nodes <n>` | nombre maximal de nœuds |
+| `mate <n>` | chercher un mat en n coups (profondeur 2n − 1) |
+| `infinite` | chercher jusqu'à `stop` |
+| `searchmoves <coup>...` | n'examiner que ces coups à la racine |
+
+`go` sans paramètre cherche jusqu'à `stop`, comme `go infinite`. En recherche
+infinie, le coup n'est donné qu'après `stop`, même si la recherche a fini plus
+tôt (mat trouvé). La recherche s'arrête d'elle-même dès qu'un mat est établi :
+une profondeur plus grande ne trouverait pas de mat plus court.
+
+Les erreurs sont signalées par une ligne `info string` : commande ou option
+inconnue, FEN invalide (la position reste inchangée), coup illégal dans
+`position` (la position s'arrête au coup précédent, comme le fait Stockfish).
+`debug`, `register` et `ponderhit` sont acceptés sans effet : Prime ne
+réfléchit pas pendant le temps de l'adversaire et ne déclare donc pas
+l'option `Ponder`.
+
+Si l'entrée se termine sans `quit` (commandes envoyées par un script, comme
+`printf 'position startpos\ngo depth 6\n' | prime`), une recherche limitée va à
+son terme et donne son coup avant que le programme s'arrête.
+
+### Gestion du temps
+
+À la pendule, Prime vise pour chaque coup une part égale du temps restant
+(un trentième, ou `1/movestogo` si la cadence le précise), plus les trois
+quarts de l'incrément. Il ne commence plus de nouvelle profondeur passé la
+moitié de ce temps visé, et interrompt la profondeur en cours à trois fois ce
+temps (jamais plus des trois quarts du temps restant). Une profondeur
+interrompue est abandonnée : le coup joué est celui de la dernière profondeur
+terminée. La profondeur 1 va toujours à son terme, pour qu'il y ait toujours un
+coup à jouer ; un coup forcé (seul coup légal) est joué tout de suite.
+
+Exemple réel, 60 s plus 1 s par coup, depuis la position initiale :
+
+```text
+$ printf 'position startpos\ngo wtime 60000 btime 60000 winc 1000 binc 1000\n' | prime
+info depth 1 score cp 50 nodes 21 nps 2800000 time 0 pv b1c3
+...
+info depth 7 score cp 95 nodes 2441231 nps 9654094 time 252 pv b1c3 e7e6 e2e4 g8e7 f1c4 b8c6 c4e6
+info depth 8 score cp -60 nodes 22811635 nps 9273977 time 2459 pv e2e3 b8c6 b1c3 g8f6 g1f3 f6g4 e3e4 g4f2
+bestmove e2e3
+```
+
+Temps visé : 59,97 s / 30 + 0,75 s ≈ 2,75 s. La profondeur 8 a commencé à
+0,25 s (avant la borne de 1,37 s) et s'est terminée à 2,46 s ; la moitié du
+temps visé étant passée, le moteur a joué.
 
 ### Chercher un coup
 
@@ -274,7 +374,21 @@ assertions de debug actives. Ils prennent quelques secondes et couvrent :
 - **tactique et règles** : mat en un et en deux, préférence pour le mat le plus
   court, mat subi, racine matée ou pate, dame gagnée, pat évité, répétition
   réclamée par le camp perdant, règle des 50 coups (avec la priorité du mat),
-  détection des répétitions sur le plateau et format des scores UCI.
+  détection des répétitions sur le plateau et format des scores UCI ;
+- **recherche pilotée par des limites** : un rapport par profondeur,
+  identique à une recherche isolée à cette profondeur ; arrêt sur mat établi,
+  limite de nœuds, délai, ordre d'arrêt (la profondeur 1 étant toujours
+  terminée) ; coup forcé joué tout de suite ; restriction des coups de la
+  racine ; budgets de temps de toutes les cadences ;
+- **protocole UCI**, commande par commande : `position` (coups, FEN, erreurs),
+  `go` sous toutes ses formes, `stop`, `isready` pendant une recherche,
+  recherche infinie qui attend `stop`, `quit` pendant une recherche,
+  `setoption` ;
+- **UCI de bout en bout** (`tests/uci.rs`) : le programme est lancé comme le
+  ferait une interface graphique, et piloté par son entrée et sa sortie
+  standard (échange initial, courte partie, `stop` et `isready` pendant une
+  recherche infinie, coup à la pendule rendu à temps, fin de l'entrée sans
+  `quit`).
 
 ## Résultats perft : attendu et obtenu
 
@@ -375,10 +489,12 @@ src/
 ├── eval/
 │   ├── mod.rs        évaluation : matériel, phase de jeu, interpolation
 │   └── psqt.rs       tables de position, construites à la compilation
-├── search.rs         négamax alpha-bêta, scores de mat, variante principale
-└── uci.rs            protocole UCI (minimal jusqu'à la v0.3)
+├── search.rs         négamax alpha-bêta, scores de mat, variante principale, limites et arrêt
+├── timeman.rs        gestion du temps : budget de chaque coup
+└── uci.rs            protocole UCI, recherche dans un fil d'exécution à part
 tests/
-└── perft.rs          tests perft (positions CPW et positions pièges)
+├── perft.rs          tests perft (positions CPW et positions pièges)
+└── uci.rs            tests UCI de bout en bout, sur le programme compilé
 ```
 
 Quelques choix techniques :
@@ -415,6 +531,21 @@ Quelques choix techniques :
   vaut nulle : si elle se répète une fois, elle peut se répéter encore. C'est
   la convention de la plupart des moteurs, plus simple et plus prudente que
   d'attendre la troisième occurrence.
+- **Un fil pour lire, un fil pour chercher.** Le fil principal lit les
+  commandes UCI ; `go` confie une copie de la position et le moteur de
+  recherche à un fil dédié, qui écrit ses lignes `info` et `bestmove` puis rend
+  le moteur de recherche en se terminant. `stop` lève un drapeau atomique
+  partagé, consulté à chaque nœud ; le temps, plus coûteux à lire, n'est
+  consulté que tous les 1024 nœuds. Chaque ligne est écrite d'un bloc et
+  envoyée aussitôt.
+- **Profondeurs croissantes, version minimale.** Pour pouvoir s'arrêter à tout
+  moment avec un coup sûr, `go` cherche à la profondeur 1, puis 2, 3… et garde
+  le résultat de la dernière profondeur terminée. En v0.3, chaque profondeur
+  repart de zéro, ce qui coûte de 5 à 20 % de nœuds en plus (selon la
+  position) qu'une recherche directe à la profondeur finale. La v0.4 en fera
+  un vrai approfondissement itératif : la variante de la profondeur
+  précédente et la table de transposition guideront le tri des coups, et la
+  gestion du temps sera revue en conséquence.
 - **Prête pour la suite.** Les coups tiennent sur 16 bits (entrées de table
   compactes), l'historique de `unmake_move` accueillera le coup nul (v0.5) et
   le moteur de recherche (`Searcher`) conserve ses tables d'une recherche à
@@ -425,8 +556,8 @@ Quelques choix techniques :
 | version | contenu |
 |---------|---------|
 | v0.1 | plateau en bitboards, FEN, coups légaux, make/unmake, perft |
-| **v0.2** | évaluation (matériel et tables de position), négamax avec élagage alpha-bêta (**cette version**) |
-| v0.3 | protocole UCI complet (`uci`, `isready`, `position`, `go`, `stop`, `quit`) |
+| v0.2 | évaluation (matériel et tables de position), négamax avec élagage alpha-bêta |
+| **v0.3** | protocole UCI complet (`uci`, `isready`, `position`, `go`, `stop`, `quit`), gestion du temps (**cette version**) |
 | v0.4 | approfondissement itératif, tri des coups (MVV-LVA), table de transposition, recherche de quiescence |
 | v0.5 | coups killers, historique, réductions des coups tardifs, coup nul |
 | v0.6 | évaluation raffinée |

@@ -1,9 +1,18 @@
 //! Recherche : négamax avec élagage alpha-bêta.
 //!
-//! En v0.2, la recherche explore l'arbre jusqu'à une profondeur fixe et évalue
-//! statiquement chaque feuille ([`evaluate`]). Les coups sont essayés dans
-//! l'ordre de la génération : l'ordonnancement, l'approfondissement itératif,
-//! la table de transposition et la recherche de quiescence arrivent en v0.4.
+//! La recherche explore l'arbre jusqu'à une profondeur donnée et évalue
+//! statiquement chaque feuille ([`evaluate`]). Elle s'utilise de deux façons :
+//! - [`Searcher::search`] : une recherche à profondeur fixe, d'un seul tenant
+//!   (ligne de commande, tests, banc d'essai) ;
+//! - [`Searcher::think`] : la recherche pilotée par le protocole UCI. Elle
+//!   cherche à la profondeur 1, puis 2, 3… jusqu'à une limite (profondeur,
+//!   nœuds, temps) ou un ordre d'arrêt, et rend le résultat de la dernière
+//!   profondeur terminée. Une profondeur interrompue est abandonnée.
+//!
+//! En v0.3, chaque profondeur repart de zéro et les coups sont essayés dans
+//! l'ordre de la génération. L'approfondissement itératif proprement dit (la
+//! profondeur précédente sert à trier les coups), la table de transposition et
+//! la recherche de quiescence arrivent en v0.4.
 //!
 //! # Scores
 //!
@@ -20,11 +29,14 @@
 //! encore. La règle des 50 coups vaut nulle aussi, sauf si le coup qui
 //! l'atteint donne mat.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::board::Board;
 use crate::eval::{evaluate, Value};
-use crate::moves::Move;
+use crate::moves::{Move, MoveList};
 
 /// Profondeur maximale de l'arbre, en demi-coups depuis la racine.
 pub const MAX_PLY: usize = 128;
@@ -92,10 +104,61 @@ pub struct SearchResult {
     pub score: Value,
     /// Profondeur de la recherche, en demi-coups.
     pub depth: u32,
-    /// Nombre de nœuds visités (positions atteintes, feuilles comprises).
+    /// Nombre de nœuds visités (positions atteintes, feuilles comprises),
+    /// toutes profondeurs confondues.
     pub nodes: u64,
+    /// Temps écoulé depuis le début de la recherche.
+    pub elapsed: Duration,
     /// Variante principale : la suite de coups attendue des deux camps.
     pub pv: Vec<Move>,
+}
+
+impl SearchResult {
+    /// Nœuds par seconde (0 si le temps écoulé est nul).
+    pub fn nps(&self) -> u64 {
+        match self.elapsed.as_nanos() {
+            0 => 0,
+            nanos => (u128::from(self.nodes) * 1_000_000_000 / nanos) as u64,
+        }
+    }
+
+    /// Ligne `info` du protocole UCI décrivant ce résultat. Le champ `pv` est
+    /// omis s'il n'y a aucun coup (mat ou pat).
+    pub fn uci_info(&self) -> String {
+        let mut line = format!(
+            "info depth {} score {} nodes {} nps {} time {}",
+            self.depth,
+            UciScore(self.score),
+            self.nodes,
+            self.nps(),
+            self.elapsed.as_millis()
+        );
+        if !self.pv.is_empty() {
+            line.push_str(" pv");
+            for mv in &self.pv {
+                // L'écriture dans une `String` n'échoue jamais.
+                let _ = write!(line, " {mv}");
+            }
+        }
+        line
+    }
+}
+
+/// Limites d'une recherche lancée par [`Searcher::think`]. Sans aucune limite,
+/// la recherche ne s'arrête que sur ordre (voir [`Searcher::stop_flag`]), sur
+/// un mat ou à la profondeur [`MAX_DEPTH`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Limits {
+    /// Profondeur maximale, en demi-coups.
+    pub depth: Option<u32>,
+    /// Nombre maximal de nœuds.
+    pub nodes: Option<u64>,
+    /// Passé ce délai, aucune nouvelle profondeur n'est commencée.
+    pub soft_time: Option<Duration>,
+    /// Passé ce délai, la profondeur en cours est interrompue.
+    pub hard_time: Option<Duration>,
+    /// Coups à examiner à la racine ; vide (ou sans aucun coup légal) : tous.
+    pub search_moves: Vec<Move>,
 }
 
 /// Table triangulaire des variantes principales : la ligne `ply` contient la
@@ -134,10 +197,24 @@ impl PvTable {
     }
 }
 
+/// Le temps n'est consulté que tous les `TIME_CHECK_INTERVAL` nœuds :
+/// `Instant::now` coûte bien plus cher que la visite d'un nœud.
+const TIME_CHECK_INTERVAL: u64 = 1024;
+
 /// Moteur de recherche. Il conserve ses tables d'une recherche à l'autre.
 pub struct Searcher {
     nodes: u64,
     pv: Box<PvTable>,
+    /// Coups examinés à la racine.
+    root_moves: MoveList,
+    /// Ordre d'arrêt, partagé avec le fil qui lit les commandes UCI.
+    stop: Arc<AtomicBool>,
+    /// Vrai dès que la recherche en cours doit s'interrompre.
+    stopped: bool,
+    /// Faux tant que la recherche ne doit pas être interrompue.
+    interruptible: bool,
+    node_limit: u64,
+    deadline: Option<Instant>,
 }
 
 impl Searcher {
@@ -145,23 +222,129 @@ impl Searcher {
         Searcher {
             nodes: 0,
             pv: Box::new(PvTable::new()),
+            root_moves: MoveList::new(),
+            stop: Arc::new(AtomicBool::new(false)),
+            stopped: false,
+            interruptible: false,
+            node_limit: u64::MAX,
+            deadline: None,
         }
     }
 
+    /// Ordre d'arrêt de [`Searcher::think`] : le passer à `true` (depuis un
+    /// autre fil) interrompt la recherche, qui rend alors le résultat de la
+    /// dernière profondeur terminée. C'est à l'appelant de le remettre à
+    /// `false` avant une nouvelle recherche.
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+
     /// Cherche le meilleur coup de `board` à la profondeur `depth` (ramenée
-    /// entre 1 et [`MAX_DEPTH`]). Le plateau est rendu dans son état initial.
+    /// entre 1 et [`MAX_DEPTH`]), sans limite de temps et sans tenir compte de
+    /// l'ordre d'arrêt. Le plateau est rendu dans son état initial.
     pub fn search(&mut self, board: &mut Board, depth: u32) -> SearchResult {
-        let depth = depth.clamp(1, MAX_DEPTH);
+        let start = Instant::now();
+        self.prepare(board, &Limits::default(), start);
+        self.interruptible = false;
+        self.search_root(board, depth.clamp(1, MAX_DEPTH), start)
+            .expect("une recherche non interruptible va toujours à son terme")
+    }
+
+    /// Recherche pilotée par des limites : profondeurs 1, 2, 3… jusqu'à ce
+    /// qu'une limite soit atteinte, que l'ordre d'arrêt soit donné ou qu'un
+    /// mat soit établi. `report` reçoit le résultat de chaque profondeur
+    /// terminée ; la fonction renvoie le dernier.
+    ///
+    /// La profondeur 1 va toujours à son terme, quelles que soient les
+    /// limites : il y a ainsi toujours un coup à jouer.
+    pub fn think(
+        &mut self,
+        board: &mut Board,
+        limits: &Limits,
+        mut report: impl FnMut(&SearchResult),
+    ) -> SearchResult {
+        let start = Instant::now();
+        self.prepare(board, limits, start);
+        let max_depth = limits.depth.unwrap_or(MAX_DEPTH).clamp(1, MAX_DEPTH);
+
+        let mut best = None;
+        for depth in 1..=max_depth {
+            self.interruptible = depth > 1;
+            let Some(result) = self.search_root(board, depth, start) else {
+                break; // profondeur interrompue : son résultat est incomplet
+            };
+            report(&result);
+            // Plus rien à chercher : aucun coup, ou un mat établi (à cette
+            // profondeur, tous les mats plus courts auraient été vus).
+            let settled = result.best_move.is_none() || is_mate_score(result.score);
+            // Un seul coup légal : inutile de consommer le temps de la pendule.
+            let forced = self.root_moves.len() == 1 && limits.soft_time.is_some();
+            let out_of_time = limits.soft_time.is_some_and(|soft| start.elapsed() >= soft);
+            best = Some(result);
+            if settled || forced || out_of_time {
+                break;
+            }
+        }
+        best.expect("la profondeur 1 va toujours à son terme")
+    }
+
+    /// Remet à zéro les compteurs et fixe les coups de la racine et les
+    /// limites de la recherche qui commence à `start`.
+    fn prepare(&mut self, board: &Board, limits: &Limits, start: Instant) {
         self.nodes = 0;
+        self.stopped = false;
+        self.node_limit = limits.nodes.unwrap_or(u64::MAX);
+        self.deadline = limits.hard_time.map(|time| start + time);
+
+        let legal = board.legal_moves();
+        self.root_moves.clear();
+        for &mv in legal.iter() {
+            if limits.search_moves.contains(&mv) {
+                self.root_moves.push(mv);
+            }
+        }
+        if self.root_moves.is_empty() {
+            self.root_moves = legal;
+        }
+    }
+
+    /// Recherche complète à la profondeur `depth` ; `None` si elle a été
+    /// interrompue.
+    fn search_root(
+        &mut self,
+        board: &mut Board,
+        depth: u32,
+        start: Instant,
+    ) -> Option<SearchResult> {
         let score = self.negamax(board, depth, 0, -INFINITY, INFINITY);
+        if self.stopped {
+            return None;
+        }
         let pv = self.pv.line(0).to_vec();
-        SearchResult {
+        Some(SearchResult {
             best_move: pv.first().copied(),
             score,
             depth,
             nodes: self.nodes,
+            elapsed: start.elapsed(),
             pv,
+        })
+    }
+
+    /// Vrai si la recherche doit s'interrompre : ordre d'arrêt, limite de
+    /// nœuds ou délai dépassé.
+    #[inline]
+    fn should_stop(&mut self) -> bool {
+        if !self.interruptible || self.stopped {
+            return self.stopped;
         }
+        self.stopped = self.stop.load(Ordering::Relaxed)
+            || self.nodes >= self.node_limit
+            || (self.nodes % TIME_CHECK_INTERVAL == 0
+                && self
+                    .deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline));
+        self.stopped
     }
 
     /// Négamax alpha-bêta « fail-soft » : le score renvoyé peut sortir de la
@@ -178,6 +361,10 @@ impl Searcher {
     ) -> Value {
         self.pv.clear(ply);
         self.nodes += 1;
+        if self.should_stop() {
+            // La valeur n'a pas d'importance : la profondeur sera abandonnée.
+            return DRAW;
+        }
 
         // À la racine, on cherche un coup même si la position est déjà nulle.
         if ply > 0 && board.is_repetition() {
@@ -187,7 +374,11 @@ impl Searcher {
         // Les coups sont générés avant de tester la profondeur : une feuille
         // sans coup légal est un mat ou un pat, pas une position à évaluer.
         // Sans cela, un mat donné au dernier demi-coup passerait inaperçu.
-        let moves = board.legal_moves();
+        let moves = if ply == 0 {
+            self.root_moves.clone()
+        } else {
+            board.legal_moves()
+        };
         if moves.is_empty() {
             return if board.in_check() {
                 mated_in(ply)
@@ -208,6 +399,9 @@ impl Searcher {
             board.make_move(mv);
             let score = -self.negamax(board, depth - 1, ply + 1, -beta, -alpha);
             board.unmake_move(mv);
+            if self.stopped {
+                return DRAW;
+            }
 
             if score > best {
                 best = score;
@@ -463,5 +657,148 @@ mod tests {
         assert_eq!(UciScore(mated_in(4)).to_string(), "mate -2");
         assert_eq!(UciScore(mated_in(0)).to_string(), "mate 0");
         assert!(is_mate_score(mated_in(0)) && !is_mate_score(MATE_BOUND - 1));
+    }
+
+    // --- Recherche pilotée par des limites (`think`) ----------------------
+
+    fn think(fen: &str, limits: &Limits) -> (SearchResult, Vec<SearchResult>) {
+        let mut reports = Vec::new();
+        let result = Searcher::new().think(&mut board(fen), limits, |r| reports.push(r.clone()));
+        (result, reports)
+    }
+
+    #[test]
+    fn think_reports_every_depth() {
+        let limits = Limits {
+            depth: Some(4),
+            ..Limits::default()
+        };
+        let (result, reports) = think(REFERENCE_POSITIONS[0].fen, &limits);
+        let depths: Vec<u32> = reports.iter().map(|r| r.depth).collect();
+        assert_eq!(depths, [1, 2, 3, 4]);
+        assert_eq!(&result, reports.last().unwrap());
+        // Chaque profondeur donne le même résultat qu'une recherche isolée ;
+        // seuls les nœuds s'additionnent.
+        let alone = Searcher::new().search(&mut board(REFERENCE_POSITIONS[0].fen), 4);
+        assert_eq!((result.score, &result.pv), (alone.score, &alone.pv));
+        let total: u64 = (1..=4)
+            .map(|depth| Searcher::new().search(&mut Board::startpos(), depth).nodes)
+            .sum();
+        assert_eq!(result.nodes, total);
+    }
+
+    #[test]
+    fn think_stops_once_a_mate_is_established() {
+        // Sans aucune limite, la recherche s'arrête au mat en deux.
+        let (result, reports) = think("k7/8/2K5/8/8/8/8/7R w - - 0 1", &Limits::default());
+        assert_eq!(result.depth, 3);
+        assert_eq!(result.score, mate_in(3));
+        assert_eq!(reports.len(), 3);
+        // Aucun coup légal : une seule profondeur.
+        let (result, _) = think("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", &Limits::default());
+        assert_eq!((result.depth, result.best_move), (1, None));
+    }
+
+    #[test]
+    fn think_respects_the_node_limit() {
+        // Profondeurs 1 à 3 : 849 nœuds ; la profondeur 4 est interrompue.
+        let limits = Limits {
+            nodes: Some(1_000),
+            ..Limits::default()
+        };
+        let (result, _) = think(REFERENCE_POSITIONS[0].fen, &limits);
+        assert_eq!(result.depth, 3);
+        assert_eq!(result.nodes, 849);
+    }
+
+    #[test]
+    fn think_respects_the_time_limits() {
+        let limits = Limits {
+            soft_time: Some(Duration::from_millis(50)),
+            hard_time: Some(Duration::from_millis(100)),
+            ..Limits::default()
+        };
+        let start = Instant::now();
+        let (result, _) = think(REFERENCE_POSITIONS[1].fen, &limits);
+        assert!(
+            start.elapsed() < Duration::from_millis(600),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(result.best_move.is_some());
+        // Délai nul : seule la profondeur 1, toujours terminée.
+        let limits = Limits {
+            soft_time: Some(Duration::ZERO),
+            hard_time: Some(Duration::ZERO),
+            ..Limits::default()
+        };
+        let (result, _) = think(REFERENCE_POSITIONS[1].fen, &limits);
+        assert_eq!(result.depth, 1);
+    }
+
+    #[test]
+    fn think_obeys_the_stop_flag() {
+        let mut searcher = Searcher::new();
+        searcher.stop_flag().store(true, Ordering::SeqCst);
+        let result = searcher.think(&mut Board::startpos(), &Limits::default(), |_| {});
+        // L'arrêt était demandé d'avance : la profondeur 1 est tout de même
+        // terminée, pour avoir un coup à jouer.
+        assert_eq!(result.depth, 1);
+        assert!(result.best_move.is_some());
+        // `search` ignore l'ordre d'arrêt.
+        assert_eq!(searcher.search(&mut Board::startpos(), 3).depth, 3);
+    }
+
+    #[test]
+    fn think_plays_a_forced_move_at_once() {
+        // Un seul coup légal (Rb8) et une pendule : pas besoin de chercher.
+        let fen = "k7/8/1K6/8/8/8/8/7R b - - 0 1";
+        let limits = Limits {
+            soft_time: Some(Duration::from_secs(10)),
+            hard_time: Some(Duration::from_secs(30)),
+            ..Limits::default()
+        };
+        let (result, _) = think(fen, &limits);
+        assert_eq!(
+            (result.depth, result.best_move.unwrap().to_string().as_str()),
+            (1, "a8b8")
+        );
+    }
+
+    #[test]
+    fn think_restricts_the_root_moves() {
+        let mut board = Board::startpos();
+        let a3 = board.parse_uci_move("a2a3").unwrap();
+        let limits = Limits {
+            depth: Some(3),
+            search_moves: vec![a3],
+            ..Limits::default()
+        };
+        let result = Searcher::new().think(&mut board, &limits, |_| {});
+        assert_eq!(result.best_move, Some(a3));
+        // Aucun coup légal dans la liste : tous les coups sont examinés.
+        let limits = Limits {
+            depth: Some(1),
+            search_moves: vec![Move::NULL],
+            ..Limits::default()
+        };
+        let result = Searcher::new().think(&mut board, &limits, |_| {});
+        assert_eq!(result.nodes, 21);
+    }
+
+    #[test]
+    fn uci_info_line() {
+        let result = search("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1", 1);
+        let info = result.uci_info();
+        assert!(
+            info.starts_with("info depth 1 score mate 1 nodes "),
+            "{info}"
+        );
+        assert!(info.ends_with(" pv a1a8"), "{info}");
+        let mated = search(
+            "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3",
+            1,
+        );
+        assert!(!mated.uci_info().contains("pv"));
     }
 }
