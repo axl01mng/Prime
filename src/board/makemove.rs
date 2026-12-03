@@ -158,6 +158,52 @@ impl Board {
         self.halfmove_clock = undo.halfmove_clock;
         self.hash = undo.hash;
     }
+
+    /// Joue le coup nul : le trait passe à l'adversaire sans qu'aucune pièce
+    /// ne bouge. Interdit en échec (le roi resterait en prise). Sert à
+    /// l'élagage par coup nul de la recherche.
+    ///
+    /// Le compteur des 50 coups repart de zéro : un coup nul n'est pas un vrai
+    /// coup, et les positions qui le précèdent ne doivent pas compter pour les
+    /// répétitions ([`Board::is_repetition`] ne remonte pas plus loin que ce
+    /// compteur).
+    pub fn make_null_move(&mut self) {
+        debug_assert!(
+            !self.in_check(),
+            "make_null_move : le camp au trait est en échec"
+        );
+        self.history.push(Undo {
+            mv: Move::NULL,
+            captured: None,
+            castling: self.castling,
+            ep_square: self.ep_square,
+            halfmove_clock: self.halfmove_clock,
+            hash: self.hash,
+        });
+        let mut hash = self.hash ^ zobrist::side_key();
+        if let Some(ep) = self.ep_square.take() {
+            hash ^= zobrist::en_passant_key(ep);
+        }
+        self.halfmove_clock = 0;
+        self.side_to_move = !self.side_to_move;
+        self.hash = hash;
+    }
+
+    /// Annule le coup nul, qui doit être le dernier coup joué.
+    pub fn unmake_null_move(&mut self) {
+        let undo = self
+            .history
+            .pop()
+            .expect("unmake_null_move : aucun coup à annuler");
+        debug_assert!(
+            undo.mv.is_null(),
+            "unmake_null_move : le dernier coup joué n'est pas le coup nul"
+        );
+        self.side_to_move = !self.side_to_move;
+        self.ep_square = undo.ep_square;
+        self.halfmove_clock = undo.halfmove_clock;
+        self.hash = undo.hash;
+    }
 }
 
 /// Case du pion pris en passant quand le camp `us` arrive en `to`.
@@ -291,5 +337,45 @@ mod tests {
         assert_eq!(board.to_fen(), "1N2k3/8/8/8/8/8/8/4K3 b - - 0 1");
         board.unmake_move(mv);
         assert_eq!(board.to_fen(), "1n2k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+    }
+
+    #[test]
+    fn null_move_passes_the_turn() {
+        // Les noirs pourraient prendre en passant : après le coup nul, ce
+        // droit disparaît (il ne vaut que pour le coup qui suit l'avance).
+        let mut board = Board::from_fen("4k3/8/8/8/3pP3/8/8/4K3 b - e3 0 40").unwrap();
+        let before = board.clone();
+        board.make_null_move();
+        assert_eq!(board.side_to_move(), Color::White);
+        assert_eq!(board.ep_square(), None);
+        assert_eq!(board.halfmove_clock(), 0);
+        assert_eq!(board.hash(), board.compute_hash());
+        assert!(board.last_move().unwrap().is_null());
+        assert_eq!(board.to_fen(), "4k3/8/8/8/3pP3/8/8/4K3 w - - 0 40");
+        board.unmake_null_move();
+        assert_eq!(board, before);
+    }
+
+    #[test]
+    fn repetitions_do_not_reach_across_a_null_move() {
+        // Coup nul des blancs, puis la tour noire fait un triangle sur la
+        // colonne h pendant que la tour blanche fait un aller-retour : la
+        // position de départ revient, blancs au trait. Elle n'a pourtant été
+        // reproduite que grâce au coup nul, qui n'est pas un vrai coup.
+        let mut board = Board::from_fen("1k5r/8/8/8/8/8/8/R5K1 w - - 0 1").unwrap();
+        let start = board.hash();
+        board.make_null_move();
+        for text in ["h8h6", "a1a2", "h6h7", "a2a1", "h7h8"] {
+            board.make_move(board.parse_uci_move(text).unwrap());
+        }
+        assert_eq!(board.hash(), start);
+        assert_eq!(board.halfmove_clock(), 5);
+        assert!(!board.is_repetition());
+        // Les positions qui suivent le coup nul comptent, elles : les deux
+        // tours repartent et reviennent.
+        for text in ["a1a2", "h8h7", "a2a1", "h7h8"] {
+            board.make_move(board.parse_uci_move(text).unwrap());
+        }
+        assert!(board.is_repetition());
     }
 }

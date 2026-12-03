@@ -18,6 +18,20 @@ fn search(fen: &str, depth: u32) -> SearchResult {
     Searcher::new().search(&mut board(fen), depth)
 }
 
+/// Recherche exacte : sans coup nul ni réduction des coups tardifs, et sans
+/// table de transposition si `mb` vaut 0. Son score est celui du minimax.
+fn exact_searcher(mb: usize) -> Searcher {
+    pruning(mb, false, false)
+}
+
+/// Recherche avec une table de `mb` Mo, et les élagages sélectifs choisis.
+fn pruning(mb: usize, null_move: bool, reductions: bool) -> Searcher {
+    let mut searcher = Searcher::with_hash_mb(mb);
+    searcher.null_move_pruning = null_move;
+    searcher.late_move_reductions = reductions;
+    searcher
+}
+
 fn best_move(result: &SearchResult) -> String {
     result
         .best_move
@@ -104,13 +118,14 @@ const MINIMAX_POSITIONS: [(&str, u32); 6] = [
 
 #[test]
 fn alpha_beta_matches_minimax() {
-    // Sans table de transposition, l'alpha-bêta trouve exactement le score du
-    // minimax (quiescence comprise), quel que soit l'ordre des coups.
+    // Sans table de transposition ni élagage sélectif, l'alpha-bêta (fenêtres
+    // nulles comprises) trouve exactement le score du minimax (quiescence
+    // comprise), quel que soit l'ordre des coups.
     for (fen, max_depth) in MINIMAX_POSITIONS {
         let mut board = board(fen);
         for depth in 1..=max_depth {
             let expected = minimax(&mut board, depth, 0, &mut 0);
-            let result = Searcher::with_hash_mb(0).search(&mut board, depth);
+            let result = exact_searcher(0).search(&mut board, depth);
             assert_eq!(result.score, expected, "{fen} à la profondeur {depth}");
             // Le coup choisi atteint bien ce score.
             let mv = result.best_move.expect("un coup légal existe");
@@ -127,11 +142,11 @@ fn pruning_and_ordering_cut_the_tree() {
     let mut board = board(REFERENCE_POSITIONS[2].fen); // position 3
     let mut minimax_nodes = 0;
     minimax(&mut board, 4, 0, &mut minimax_nodes);
-    // Sans table de transposition : alpha-bêta, tri MVV-LVA et meilleur coup
-    // de l'itération précédente en premier à la racine.
-    let alpha_beta = Searcher::with_hash_mb(0).search(&mut board, 4).nodes;
+    // Sans table de transposition : alpha-bêta, fenêtres nulles, tri des
+    // coups et meilleur coup de l'itération précédente en premier à la racine.
+    let alpha_beta = exact_searcher(0).search(&mut board, 4).nodes;
     // Avec la table de transposition.
-    let full = Searcher::new().search(&mut board, 4).nodes;
+    let full = exact_searcher(16).search(&mut board, 4).nodes;
     assert!(
         alpha_beta * 10 < minimax_nodes,
         "{alpha_beta} contre {minimax_nodes}"
@@ -215,6 +230,83 @@ fn the_transposition_table_remembers_previous_searches() {
         searcher.search(&mut Board::startpos(), 6).nodes,
         first.nodes
     );
+}
+
+// --- Élagages sélectifs : coup nul et réduction des coups tardifs ------
+
+#[test]
+fn late_move_reductions_grow_slowly() {
+    assert_eq!(late_move_reduction(3, 4, false), 1);
+    assert_eq!(late_move_reduction(3, 4, true), 0);
+    assert_eq!(late_move_reduction(20, 40, false), 5);
+    // Il reste toujours au moins un demi-coup à chercher.
+    assert_eq!(late_move_reduction(4, 63, false), 2);
+    for depth in 1..=MAX_DEPTH {
+        for number in 1..=100 {
+            let reduction = late_move_reduction(depth, number, false);
+            assert!(reduction <= depth.saturating_sub(2), "{depth} {number}");
+            assert!(late_move_reduction(depth, number, true) <= reduction);
+            assert!(reduction <= late_move_reduction(depth + 1, number, false));
+            assert!(reduction <= late_move_reduction(depth, number + 1, false));
+        }
+    }
+}
+
+#[test]
+fn selective_pruning_shrinks_the_tree() {
+    // À profondeur égale, chacun des deux élagages réduit l'arbre, et les
+    // deux ensemble bien davantage. Le coup nul n'est rentable qu'assez
+    // profond : dans Kiwipete, très tactique, ses recherches échouent souvent
+    // et il coûte plus qu'il ne rapporte à la profondeur 5 (pas à la 7).
+    for (position, depth) in [(0, 6), (1, 7), (2, 9), (5, 6)] {
+        let fen = REFERENCE_POSITIONS[position].fen;
+        let nodes = |null_move, reductions| {
+            let result = pruning(16, null_move, reductions).search(&mut board(fen), depth);
+            assert!(board(fen)
+                .legal_moves()
+                .contains(&result.best_move.unwrap()));
+            result.nodes
+        };
+        let exact = nodes(false, false);
+        let null_move = nodes(true, false);
+        let reductions = nodes(false, true);
+        let both = nodes(true, true);
+        let name = REFERENCE_POSITIONS[position].name;
+        assert!(null_move < exact, "{name} : {null_move} contre {exact}");
+        assert!(reductions < exact, "{name} : {reductions} contre {exact}");
+        assert!(both * 2 < exact, "{name} : {both} contre {exact}");
+    }
+}
+
+#[test]
+fn null_move_is_never_tried_without_pieces() {
+    // Finale de pions, où le zugzwang est courant : la recherche est la même
+    // avec ou sans élagage par coup nul.
+    let fen = "8/5k2/3p2p1/p2P1p2/P4P2/4K1P1/8/8 w - - 0 1";
+    let with = pruning(16, true, true).search(&mut board(fen), 12);
+    let without = pruning(16, false, true).search(&mut board(fen), 12);
+    assert_eq!(without_time(&with), without_time(&without));
+    // Avec une pièce, le coup nul est bien tenté.
+    let fen = "8/5k2/3p2p1/p2P1p2/P4P2/4K1P1/8/2B5 w - - 0 1";
+    let with = pruning(16, true, true).search(&mut board(fen), 12);
+    let without = pruning(16, false, true).search(&mut board(fen), 12);
+    assert_ne!(with.nodes, without.nodes);
+}
+
+#[test]
+fn mutual_zugzwang_is_seen() {
+    // Trébuchet : chaque roi attaque le pion adverse et défend le sien. Le
+    // camp au trait doit s'écarter et perdre son pion ; passer son tour l'en
+    // dispenserait. (L'absence de coup nul en finale de pions est vérifiée
+    // par `null_move_is_never_tried_without_pieces` : ce test-ci passerait
+    // aussi sans elle, la position étant sur la variante principale.)
+    for fen in [
+        "8/8/8/2Kp4/3Pk3/8/8/8 w - - 0 1",
+        "8/8/8/2Kp4/3Pk3/8/8/8 b - - 0 1",
+    ] {
+        let result = search(fen, 10);
+        assert!(result.score < -50, "{fen} : {}", result.score);
+    }
 }
 
 #[test]
@@ -491,14 +583,17 @@ fn think_restricts_the_root_moves() {
     };
     let result = Searcher::new().think(&mut board, &limits, |_| {});
     assert_eq!(result.best_move, Some(a3));
-    // Aucun coup légal dans la liste : tous les coups sont examinés.
+    // Aucun coup légal dans la liste : tous les coups sont examinés, comme
+    // sans restriction.
     let limits = Limits {
-        depth: Some(1),
+        depth: Some(3),
         search_moves: vec![Move::NULL],
         ..Limits::default()
     };
     let result = Searcher::new().think(&mut board, &limits, |_| {});
-    assert_eq!(result.nodes, 21);
+    let unrestricted = Searcher::new().search(&mut board, 3);
+    assert_eq!(without_time(&result), without_time(&unrestricted));
+    assert_ne!(result.best_move, Some(a3));
 }
 
 #[test]

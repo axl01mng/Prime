@@ -11,7 +11,10 @@ Cute Chess, BanksiaGUI…) pour jouer des parties à la pendule. La v0.4 rend la
 recherche plus juste et plus économe : approfondissement itératif, table de
 transposition, tri des coups et recherche de quiescence. À profondeur égale,
 elle visite environ dix fois moins de nœuds et ne s'arrête plus au milieu d'un
-échange.
+échange. La v0.5 rend la recherche sélective : coups killers, historique,
+réductions des coups tardifs et coup nul. Dans le même temps, elle va de 5 à 9
+demi-coups plus loin, et elle a battu la v0.4 avec 83,5 % des points sur 200
+parties rapides.
 
 ## Fonctionnalités
 
@@ -81,6 +84,23 @@ elle visite environ dix fois moins de nœuds et ne s'arrête plus au milieu d'un
   (quiescence comprise), et `hashfull`, le remplissage de la table en pour
   mille.
 
+### Recherche sélective (v0.5)
+
+- **Coups killers** : pour chaque demi-coup depuis la racine, les deux
+  derniers coups tranquilles qui y ont provoqué une coupure sont essayés
+  juste après les prises.
+- **Historique** : les autres coups tranquilles sont triés selon leur succès
+  passé dans toute la recherche (coupures obtenues, essais infructueux).
+- **Fenêtres nulles** (PVS) : après le premier coup, chaque coup est d'abord
+  testé à moindre coût (« fait-il mieux que le meilleur coup actuel ? »), et
+  cherché complètement seulement si c'est le cas.
+- **Réductions des coups tardifs** (LMR) : les coups tranquilles essayés
+  tard, a priori moins bons grâce au tri, sont cherchés moins profondément,
+  et de nouveau à pleine profondeur s'ils surprennent.
+- **Coup nul** : quand le camp au trait est si bien placé que même en passant
+  son tour il garde l'avantage (recherche réduite), la position est coupée
+  sans examiner ses coups. Jamais en échec ni en finale de pions (zugzwang).
+
 ## Compiler
 
 Prérequis : Rust stable, installé avec [rustup](https://rustup.rs). Prime est
@@ -119,18 +139,18 @@ uci
 isready
 position startpos moves e2e4 e7e5
 go depth 5
-id name Prime 0.4.0
+id name Prime 0.5.0
 id author Axel Besombes
 option name Hash type spin default 16 min 1 max 4096
 option name Clear Hash type button
 option name Move Overhead type spin default 30 min 0 max 5000
 uciok
 readyok
-info depth 1 seldepth 3 score cp 50 nodes 32 nps 1403508 hashfull 0 time 0 pv b1c3
-info depth 2 seldepth 8 score cp 0 nodes 273 nps 1839622 hashfull 0 time 0 pv b1c3 b8c6
-info depth 3 seldepth 6 score cp 50 nodes 1337 nps 4113846 hashfull 1 time 0 pv b1c3 b8c6 g1f3
-info depth 4 seldepth 16 score cp 0 nodes 9731 nps 5420264 hashfull 1 time 1 pv b1c3 b8c6 g1f3 g8f6
-info depth 5 seldepth 14 score cp 40 nodes 53428 nps 5547157 hashfull 4 time 9 pv b1c3 b8c6 g1f3 g8f6 d2d4
+info depth 1 seldepth 3 score cp 50 nodes 36 nps 1706161 hashfull 0 time 0 pv b1c3
+info depth 2 seldepth 6 score cp 0 nodes 164 nps 1272304 hashfull 0 time 0 pv b1c3 b8c6
+info depth 3 seldepth 5 score cp 50 nodes 659 nps 1839754 hashfull 0 time 0 pv b1c3 b8c6 g1f3
+info depth 4 seldepth 14 score cp 0 nodes 4235 nps 3385291 hashfull 3 time 1 pv b1c3 b8c6 g1f3 g8f6
+info depth 5 seldepth 13 score cp 40 nodes 7937 nps 3888780 hashfull 3 time 2 pv b1c3 b8c6 g1f3 g8f6 d2d4
 bestmove b1c3
 ```
 
@@ -171,7 +191,9 @@ millisecondes et variante principale.
 `go` sans paramètre cherche jusqu'à `stop`, comme `go infinite`. En recherche
 infinie, le coup n'est donné qu'après `stop`, même si la recherche a fini plus
 tôt (mat trouvé). La recherche s'arrête d'elle-même dès qu'un mat est établi :
-une profondeur plus grande ne trouverait pas de mat plus court.
+un score de mat est prouvé par une suite forcée, le mat est donc sûr, même si
+une recherche plus profonde pourrait en trouver un plus court (les réductions
+des coups tardifs peuvent le masquer).
 
 Les erreurs sont signalées par une ligne `info string` : commande ou option
 inconnue, FEN invalide (la position reste inchangée), coup illégal dans
@@ -202,17 +224,17 @@ Exemple réel, 60 s plus 1 s par coup, depuis la position initiale :
 
 ```text
 $ printf 'position startpos\ngo wtime 60000 btime 60000 winc 1000 binc 1000\n' | prime
-info depth 1 seldepth 1 score cp 50 nodes 21 nps 1567164 hashfull 0 time 0 pv b1c3
+info depth 1 seldepth 1 score cp 50 nodes 22 nps 1195652 hashfull 0 time 0 pv b1c3
 ...
-info depth 8 seldepth 24 score cp 0 nodes 1997116 nps 6359203 hashfull 153 time 314 pv e2e4 b8c6 g1f3 g8f6 e4e5 f6g4 d2d4 d7d5
-info depth 9 seldepth 26 score cp 25 nodes 9516668 nps 6507960 hashfull 508 time 1462 pv e2e4 e7e5 b1c3 b8c6 g1f3 g8f6 d2d4 f8b4 c1g5 b4c3 b2c3
-bestmove e2e4
+info depth 15 seldepth 31 score cp 20 nodes 5483167 nps 5279442 hashfull 408 time 1038 pv e2e4 e7e5 g1f3 g8f6 f3e5 d8e7 d2d4 d7d6 e5d3 f6e4 c1e3 b8c6 d4d5 c6e5 b1d2
+info depth 16 seldepth 34 score cp 7 nodes 13798935 nps 5245389 hashfull 710 time 2630 pv g1f3 g8f6 d2d4 d7d5 e2e3 e7e6 b1c3 b8c6 f1d3 f8d6 e1g1 e6e5 d4e5 c6e5 f3e5 d6e5
+bestmove g1f3
 ```
 
-Temps visé : 59,97 s / 30 + 0,75 s ≈ 2,75 s. La profondeur 9 a commencé à
-0,31 s (avant la borne de 1,37 s) et s'est terminée à 1,46 s ; la moitié du
-temps visé étant passée, le moteur a joué. Avec la même cadence, la v0.3
-atteignait la profondeur 8 en 2,46 s.
+Temps visé : 59,97 s / 30 + 0,75 s ≈ 2,75 s. La profondeur 16 a commencé à
+1,04 s (avant la borne de 1,37 s) et s'est terminée à 2,63 s ; la moitié du
+temps visé étant passée, le moteur a joué. Avec la même cadence, la v0.4
+atteignait la profondeur 9 en 1,46 s, et la v0.3 la profondeur 8 en 2,46 s.
 
 ### Chercher un coup
 
@@ -230,9 +252,9 @@ centipions ou `mate` suivi du nombre de coups), puis le meilleur coup.
 $ prime search 3 "k7/8/2K5/8/8/8/8/7R w - - 0 1"
 (diagramme de la position, FEN et hash)
 
-info depth 1 seldepth 2 score cp 576 nodes 24 nps 1818181 hashfull 0 time 0 pv c6d5
-info depth 2 seldepth 2 score cp 557 nodes 69 nps 1002906 hashfull 0 time 0 pv c6d5 a8b8
-info depth 3 seldepth 4 score mate 2 nodes 594 nps 4119278 hashfull 0 time 0 pv c6b6 a8b8 h1h8
+info depth 1 seldepth 2 score cp 576 nodes 26 nps 1688311 hashfull 0 time 0 pv c6d5
+info depth 2 seldepth 2 score cp 557 nodes 72 nps 1417322 hashfull 0 time 0 pv c6d5 a8b8
+info depth 3 seldepth 4 score mate 2 nodes 424 nps 1964782 hashfull 0 time 0 pv c6b6 a8b8 h1h8
 bestmove c6b6
 ```
 
@@ -268,8 +290,10 @@ bestmove b1c3
 Grâce aux prises qui prolongent les feuilles, certaines suites examinées
 atteignent 16 demi-coups (`seldepth`), et le score reste modeste à toutes les
 profondeurs. La profondeur 5 demande aussi près de trois fois moins de nœuds
-qu'en v0.3 (53 428 contre 146 742). Ce n'est pas encore un joueur fort :
-l'évaluation ne connaît que le matériel et les tables de position.
+qu'en v0.3 (53 428 contre 146 742). En v0.5, la même recherche donne le même
+score et la même variante avec 7 937 nœuds seulement. Ce n'est pas encore un
+joueur fort : l'évaluation ne connaît que le matériel et les tables de
+position.
 
 ### Évaluer une position
 
@@ -368,34 +392,86 @@ donnait 238 Mnps au total, celle de la v0.3 341 Mnps.
 
 | perft              | profondeur |      nœuds | temps (s) |     vitesse |
 |--------------------|-----------:|-----------:|----------:|------------:|
-| startpos           |          6 | 119060324  |     0,327 | 364,5 Mnps  |
-| kiwipete           |          5 | 193690690  |     0,437 | 443,1 Mnps  |
-| position3          |          7 | 178633661  |     0,801 | 223,0 Mnps  |
-| position4          |          5 | 15833292   |     0,043 | 371,7 Mnps  |
-| position4-mirrored |          5 | 15833292   |     0,041 | 387,9 Mnps  |
-| position5          |          5 | 89941194   |     0,215 | 419,2 Mnps  |
-| position6          |          5 | 164075551  |     0,347 | 472,3 Mnps  |
-| **total**          |            | 777068004  |     2,210 | **351,6 Mnps** |
+| startpos           |          6 | 119060324  |     0,323 | 368,0 Mnps  |
+| kiwipete           |          5 | 193690690  |     0,424 | 456,3 Mnps  |
+| position3          |          7 | 178633661  |     0,801 | 223,1 Mnps  |
+| position4          |          5 | 15833292   |     0,041 | 383,2 Mnps  |
+| position4-mirrored |          5 | 15833292   |     0,040 | 395,1 Mnps  |
+| position5          |          5 | 89941194   |     0,213 | 423,1 Mnps  |
+| position6          |          5 | 164075551  |     0,341 | 481,5 Mnps  |
+| **total**          |            | 777068004  |     2,183 | **355,9 Mnps** |
 
 | recherche          | profondeur |     nœuds | temps (s) |    vitesse | coup  | score    |
 |--------------------|-----------:|----------:|----------:|-----------:|-------|----------|
-| startpos           |          8 | 1997116   |     0,317 |  6,3 Mnps  | e2e4  | cp 0     |
-| kiwipete           |          7 | 3868538   |     0,692 |  5,6 Mnps  | d5e6  | cp 30    |
-| position3          |         12 | 3222632   |     0,452 |  7,1 Mnps  | b4f4  | cp 38    |
-| position4          |          8 | 930646    |     0,153 |  6,1 Mnps  | c4c5  | cp -512  |
-| position4-mirrored |          8 | 931311    |     0,153 |  6,1 Mnps  | c5c4  | cp -512  |
-| position5          |          7 | 1060943   |     0,151 |  7,0 Mnps  | d7c8q | cp 563   |
-| position6          |          7 | 2148746   |     0,337 |  6,4 Mnps  | c3d5  | cp 15    |
-| **total**          |            | 14159932  |     2,255 | **6,3 Mnps** |     |          |
+| startpos           |         12 | 1342379   |     0,252 |  5,3 Mnps  | e2e4  | cp 5     |
+| kiwipete           |         10 | 2053282   |     0,403 |  5,1 Mnps  | e2a6  | cp -50   |
+| position3          |         18 | 1470493   |     0,244 |  6,0 Mnps  | b4f4  | cp 65    |
+| position4          |         11 | 1452231   |     0,266 |  5,5 Mnps  | c4c5  | cp -530  |
+| position4-mirrored |         11 | 1424555   |     0,262 |  5,4 Mnps  | c5c4  | cp -530  |
+| position5          |         13 | 1602363   |     0,299 |  5,4 Mnps  | d7c8q | cp 511   |
+| position6          |         12 | 2158105   |     0,380 |  5,7 Mnps  | c3d5  | cp 23    |
+| **total**          |            | 11503408  |     2,106 | **5,5 Mnps** |     |          |
 
-Les profondeurs du benchmark de recherche ont été relevées en v0.4 (de 1 à 4
-demi-coups selon la position), pour qu'il dure toujours environ deux secondes.
-Les positions 4 et 4 symétrique donnent le même score, comme attendu ; leurs
-nombres de nœuds diffèrent parce que les coups de même valeur y sont essayés
-dans un autre ordre.
+Les profondeurs du benchmark de recherche sont relevées à chaque version qui
+accélère la recherche (en v0.5, de 3 à 6 demi-coups selon la position), pour
+qu'il dure toujours environ deux secondes. Les positions 4 et 4 symétrique
+donnent le même score, comme attendu ; leurs nombres de nœuds diffèrent parce
+que les coups de même valeur y sont essayés dans un autre ordre.
 
-**v0.3 contre v0.4, à profondeurs égales** (celles du benchmark de la v0.3,
+**v0.4 contre v0.5, à profondeurs égales** (celles du benchmark de la v0.4,
 chaque position cherchée avec `prime search`) :
+
+| position           | profondeur | nœuds v0.4 | nœuds v0.5 | rapport | score v0.4 | score v0.5 |
+|--------------------|-----------:|-----------:|-----------:|--------:|-----------:|-----------:|
+| startpos           |          8 |  1 997 116 |     46 336 |  43,1 × |       cp 0 |       cp 0 |
+| kiwipete           |          7 |  3 868 538 |    341 010 |  11,3 × |      cp 30 |      cp 30 |
+| position3          |         12 |  3 222 632 |    104 776 |  30,8 × |      cp 38 |      cp 18 |
+| position4          |          8 |    930 646 |    137 107 |   6,8 × |    cp -512 |    cp -512 |
+| position4-mirrored |          8 |    931 311 |    144 890 |   6,4 × |    cp -512 |    cp -512 |
+| position5          |          7 |  1 060 943 |     37 248 |  28,5 × |     cp 563 |     cp 563 |
+| position6          |          7 |  2 148 746 |    104 964 |  20,5 × |      cp 15 |      cp 15 |
+| **total**          |            | 14 159 932 |    916 331 | **15,5 ×** |       |            |
+
+La v0.5 visite 15,5 fois moins de nœuds et met 0,18 s au lieu de 2,26 s. Six
+scores sur sept sont identiques ; mais la v0.5 ne garantit plus le score exact
+à profondeur donnée, puisque les coups réduits et les positions coupées par le
+coup nul ne sont pas cherchés jusqu'au bout. Chaque amélioration compte : sur
+ce benchmark, killers, historique et fenêtres nulles retirent à eux seuls
+environ 27 % des nœuds (10,35 millions au lieu de 14,16). Partant de là, le
+coup nul seul en retire encore environ 63 %, les réductions des coups tardifs
+seules environ 90 %, et les deux ensemble 91 %. Chaque nœud coûte un peu plus
+cher (5,5 Mnps contre 6,3), sans doute à cause de l'évaluation statique que
+demande le coup nul et du tri des coups tranquilles par l'historique.
+
+Profondeur entièrement cherchée en 2 s par position (`go movetime 2030`, soit
+2 s de recherche avec la marge par défaut) :
+
+| position           | v0.4 | v0.5 |
+|--------------------|-----:|-----:|
+| startpos           |    9 |   15 |
+| kiwipete           |    8 |   13 |
+| position3          |   13 |   22 |
+| position4          |   10 |   15 |
+| position4-mirrored |    9 |   15 |
+| position5          |    8 |   17 |
+| position6          |    8 |   14 |
+
+Une profondeur de la v0.5 ne vaut pas une profondeur de la v0.4 (les coups
+tardifs y sont moins approfondis) : seules des parties disent si le pari est
+gagnant.
+
+**Parties v0.5 contre v0.4.** 200 parties à 100 ms par coup (70 ms de
+recherche avec la marge par défaut), depuis 100 ouvertures tirées au hasard
+(8 demi-coups aléatoires, évaluation comprise entre −60 et +60), chacune jouée
+deux fois en inversant les couleurs : **+151 =32 −17** pour la v0.5, soit
+83,5 % des points, environ **+280 Elo** (intervalle de confiance à 95 % : de
++232 à +343). 168 parties se sont terminées par un mat, 24 par une répétition
+et 8 faute de matériel. Elles ont été arbitrées par un petit programme de
+développement, hors du dépôt ; les tournois automatisés avec cutechess-cli
+restent prévus en v1.0.
+
+<details>
+<summary>v0.3 contre v0.4, à profondeurs égales (mesures de la v0.4)</summary>
 
 | position           | profondeur | nœuds v0.3 | nœuds v0.4 | rapport | score v0.3 | score v0.4 |
 |--------------------|-----------:|-----------:|-----------:|--------:|-----------:|-----------:|
@@ -408,15 +484,14 @@ chaque position cherchée avec `prime search`) :
 | position6          |          5 |  1 217 184 |    119 383 |  10,2 × |     cp 155 |      cp 35 |
 | **total**          |            | 13 847 172 |  1 421 359 | **9,7 ×** |          |            |
 
-Au total, la v0.4 visite 9,7 fois moins de nœuds et met 0,24 s au lieu de
-1,62 s, alors que chacune de ses feuilles est prolongée par la quiescence. Les
-nœuds de quiescence sont comptés. Chaque nœud coûte un peu plus cher
-(environ 6 Mnps contre 8,6) : sondage de la table, notation des coups pour le
-tri, et génération de tous les coups légaux aux nœuds de quiescence, dont
-seules les prises sont gardées. Les scores changent eux aussi, parce que la v0.4 ne s'arrête plus au
-milieu d'un échange. Les +315 de Kiwipete en v0.3, par exemple, venaient de
-la variante `d5e6 b4c3 e6f7 e8f8 f3f6`, qui se termine par la prise du cavalier
-f6 par la dame, sans voir la reprise.
+La v0.4 visitait 9,7 fois moins de nœuds que la v0.3 et mettait 0,24 s au lieu
+de 1,62 s, alors que chacune de ses feuilles était prolongée par la
+quiescence. Les scores changeaient aussi, parce que la v0.4 ne s'arrête plus au
+milieu d'un échange : les +315 de Kiwipete en v0.3 venaient de la variante
+`d5e6 b4c3 e6f7 e8f8 f3f6`, qui se termine par la prise du cavalier f6 par la
+dame, sans voir la reprise.
+
+</details>
 
 ## Tests
 
@@ -446,14 +521,24 @@ assertions de debug actives. Ils prennent quelques secondes et couvrent :
   symétrique couleurs inversées ont la même évaluation), changement de signe
   avec le trait, phase de jeu, roi à l'abri en milieu de partie et centralisé
   en finale, tables vérifiées contre les fautes de recopie ;
-- **recherche** : sans table de transposition, l'alpha-bêta avec tri des
-  coups et quiescence donne exactement le score d'un minimax sans élagage
-  suivi d'une quiescence complète (six positions calmes, jusqu'à la
-  profondeur 4), et le coup choisi atteint bien ce score ; élagage et tri
-  visitent plus de dix fois moins de nœuds que le minimax, et la table de
-  transposition en retire encore ; avec ou sans table, la variante principale
-  est légale et mène à une position calme dont l'évaluation est le score
-  annoncé ; le plateau est rendu intact ;
+- **recherche** : sans table de transposition ni élagage sélectif,
+  l'alpha-bêta avec fenêtres nulles, tri des coups et quiescence donne
+  exactement le score d'un minimax sans élagage suivi d'une quiescence
+  complète (six positions calmes, jusqu'à la profondeur 4), et le coup choisi
+  atteint bien ce score ; élagage et tri visitent plus de dix fois moins de
+  nœuds que le minimax, et la table de transposition en retire encore ; avec
+  ou sans table, la variante principale de la recherche complète (coup nul et
+  réductions compris) est légale et mène à une position calme dont
+  l'évaluation est le score annoncé ; le plateau est rendu intact ;
+- **élagages sélectifs** : table des réductions (croissante, jamais plus que
+  la profondeur moins deux) ; le coup nul et les réductions réduisent chacun
+  l'arbre, et ensemble de plus de moitié ; le coup nul n'est jamais tenté en
+  finale de pions (recherche identique avec ou sans lui), mais l'est dès
+  qu'une pièce est présente ; zugzwang mutuel (trébuchet) reconnu, quel que
+  soit le camp au trait ;
+- **coup nul sur le plateau** : trait passé, prise en passant effacée, hash
+  juste, annulation exacte ; une répétition ne remonte pas au-delà d'un coup
+  nul ;
 - **quiescence** : un pion défendu n'est pas pris par la dame, même à la
   profondeur 1 ; après 1.e4 e5, le score reste modeste à la profondeur 5 ;
 - **table de transposition** : entrées de 16 octets, enregistrement et
@@ -461,8 +546,12 @@ assertions de debug actives. Ils prennent quelques secondes et couvrent :
   distance de la racine, politique de remplacement, remplissage, table
   désactivée ; une seconde recherche identique visite plus de deux fois moins
   de nœuds, et une table vidée oublie tout ;
-- **tri des coups** : ordre MVV-LVA, coup de la table en premier, promotions,
-  prise en passant, sélection des seuls coups tactiques pour la quiescence ;
+- **tri des coups** : ordre MVV-LVA, coup de la table en premier, killers
+  après les prises et avant les autres coups tranquilles (un killer illégal
+  dans la position est ignoré), coups tranquilles par historique, notes
+  d'historique bornées et remises à zéro, killers gardant les deux coupures
+  les plus récentes, promotions, prise en passant, sélection des seuls coups
+  tactiques pour la quiescence ;
 - **tactique et règles** : mat en un et en deux, préférence pour le mat le plus
   court, mat subi, racine matée ou pate, dame gagnée, pat évité, répétition
   réclamée par le camp perdant, règle des 50 coups (avec la priorité du mat),
@@ -576,7 +665,7 @@ src/
 ├── board/
 │   ├── mod.rs        Board : bitboards et mailbox, attaques, échecs, hash, répétitions
 │   ├── fen.rs        lecture et écriture FEN, validation de la position
-│   └── makemove.rs   make_move / unmake_move
+│   └── makemove.rs   make_move / unmake_move, coup nul
 ├── moves.rs          Move (16 bits) et MoveList (tableau sur la pile)
 ├── movegen.rs        génération des coups légaux
 ├── perft.rs          perft, divide, positions de référence
@@ -584,9 +673,9 @@ src/
 │   ├── mod.rs        évaluation : matériel, phase de jeu, interpolation
 │   └── psqt.rs       tables de position, construites à la compilation
 ├── search/
-│   ├── mod.rs        approfondissement itératif, alpha-bêta, quiescence, scores de mat, limites et arrêt
+│   ├── mod.rs        approfondissement itératif, alpha-bêta à fenêtre nulle, coup nul, réductions, quiescence, limites et arrêt
 │   ├── tt.rs         table de transposition
-│   ├── ordering.rs   tri des coups (coup de la table, MVV-LVA)
+│   ├── ordering.rs   tri des coups (coup de la table, MVV-LVA, killers, historique)
 │   └── tests.rs      tests de la recherche (comparaison au minimax, tactique, limites)
 ├── timeman.rs        gestion du temps : budget de chaque coup
 └── uci.rs            protocole UCI, recherche dans un fil d'exécution à part
@@ -672,10 +761,44 @@ Quelques choix techniques :
   bout d'une suite de prises. Aucune prise n'est encore écartée d'avance (pas
   d'évaluation statique des échanges) : la quiescence explore aussi les prises
   perdantes, ce qui suffit pour l'instant.
+- **Fenêtres nulles (PVS).** Seul le premier coup de chaque nœud est cherché
+  avec la fenêtre complète `[alpha, beta]`. Les suivants le sont avec la
+  fenêtre nulle `[alpha, alpha + 1]`, qui ne demande que « mieux qu'alpha ou
+  non » et coupe beaucoup plus tôt ; un coup qui fait mieux est cherché de
+  nouveau avec la fenêtre complète. C'est exact (les tests le vérifient
+  contre le minimax), et c'est le cadre des réductions : un coup réduit est
+  cherché avec une fenêtre nulle, et seulement s'il surprend, à pleine
+  profondeur.
+- **Killers et historique.** Après les prises, les coups tranquilles sont
+  rangés selon ce qu'a appris la recherche : d'abord les deux killers du
+  demi-coup (les derniers coups tranquilles qui y ont coupé), puis les autres
+  par note d'historique. Une coupure à la profondeur d rapporte 16 d² au coup
+  (plafonné à 1024), et retire autant aux coups tranquilles essayés avant lui
+  sans succès ; la note est amortie à l'approche de ±16 384, si bien que les
+  coupures récentes comptent plus que les anciennes. Killers et historique
+  repartent de zéro à chaque recherche.
+- **Réductions des coups tardifs.** À partir du quatrième coup d'un nœud de
+  profondeur 3 ou plus, un coup tranquille qui ne donne pas échec, ne pare pas
+  un échec et n'est pas un killer est cherché moins profondément :
+  `⌊0,75 + ln(profondeur) × ln(rang du coup) / 2,25⌋` demi-coups de moins
+  (un de moins sur la variante principale, et jamais au point de laisser
+  moins d'un demi-coup). S'il fait mieux qu'alpha, il est cherché de nouveau
+  à pleine profondeur.
+- **Coup nul.** Hors variante principale, à partir de la profondeur 3, si
+  l'évaluation statique atteint déjà bêta, le camp au trait passe son tour et
+  l'adversaire joue avec une recherche réduite de 2 demi-coups (3 au-delà de
+  la profondeur 6). Si le camp au trait garde malgré tout au moins bêta, la
+  position est coupée. Pas de coup nul en échec, deux fois de suite, ni en
+  finale de pions, où le zugzwang (devoir jouer est un désavantage) le
+  rendrait faux. Un mat trouvé après un coup nul n'est pas prouvé : il est
+  ramené à bêta. Le coup nul remet à zéro le compteur des 50 coups, pour que
+  les répétitions ne remontent pas au-delà.
+- **Réglages non mesurés.** Les seuils et formules des élagages sont des
+  valeurs courantes, pas encore ajustées pour Prime : ce sera possible avec
+  les tournois automatisés de la v1.0.
 - **Prête pour la suite.** Les coups tiennent sur 16 bits (entrées de table
-  compactes), l'historique de `unmake_move` accueillera le coup nul (v0.5) et
-  le moteur de recherche (`Searcher`), qui conserve déjà sa table d'une
-  recherche à l'autre, accueillera de même les coups killers et l'historique.
+  compactes) et le moteur de recherche (`Searcher`) conserve sa table d'une
+  recherche à l'autre.
 
 ## Feuille de route
 
@@ -684,7 +807,7 @@ Quelques choix techniques :
 | v0.1 | plateau en bitboards, FEN, coups légaux, make/unmake, perft |
 | v0.2 | évaluation (matériel et tables de position), négamax avec élagage alpha-bêta |
 | v0.3 | protocole UCI complet (`uci`, `isready`, `position`, `go`, `stop`, `quit`), gestion du temps |
-| **v0.4** | approfondissement itératif, tri des coups (MVV-LVA), table de transposition, recherche de quiescence (**cette version**) |
-| v0.5 | coups killers, historique, réductions des coups tardifs, coup nul |
+| v0.4 | approfondissement itératif, tri des coups (MVV-LVA), table de transposition, recherche de quiescence |
+| **v0.5** | coups killers, historique, réductions des coups tardifs, coup nul (**cette version**) |
 | v0.6 | évaluation raffinée |
 | v1.0 | réseau NNUE, multithread, tournois automatisés avec cutechess-cli |

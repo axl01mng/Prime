@@ -143,6 +143,20 @@ impl Board {
         self.colors[0] | self.colors[1]
     }
 
+    /// Vrai si `color` a au moins une pièce autre que son roi et ses pions.
+    #[inline]
+    pub fn has_non_pawn_material(&self, color: Color) -> bool {
+        let pawns_and_kings = self.pieces(PieceType::Pawn) | self.pieces(PieceType::King);
+        self.colors(color) & !pawns_and_kings != 0
+    }
+
+    /// Dernier coup joué ([`Move::NULL`] pour un coup nul), s'il y en a un
+    /// depuis la position chargée.
+    #[inline]
+    pub fn last_move(&self) -> Option<Move> {
+        self.history.last().map(|undo| undo.mv)
+    }
+
     /// Case du roi de `color`.
     #[inline]
     pub fn king_square(&self, color: Color) -> Square {
