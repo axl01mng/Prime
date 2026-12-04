@@ -18,7 +18,12 @@ parties rapides. La v0.6 affine l'évaluation : structure de pions, pions
 passés, mobilité des pièces, sécurité du roi et connaissance des finales.
 Chaque position lui coûte plus cher à évaluer et elle voit un peu moins loin,
 mais elle juge mieux ce qu'elle voit : elle a battu la v0.5 avec 72 % des
-points sur 200 parties rapides.
+points sur 200 parties rapides. La v0.7 apporte les tournois automatisés :
+Prime tire lui-même un livre de 5000 ouvertures équilibrées, et un script fait
+jouer deux versions l'une contre l'autre sous l'arbitrage de cutechess-cli
+pour mesurer leur écart d'Elo. Rejoué ainsi sur 1000 parties à 10 s plus 0,1 s
+par coup, le match de la v0.6 contre la v0.5 donne 80 % des points à la v0.6,
+environ +242 Elo.
 
 ## Fonctionnalités
 
@@ -125,6 +130,22 @@ points sur 200 parties rapides.
   adverse repoussé vers le bord, ou vers un coin de la couleur du fou avec fou
   et cavalier, et rois rapprochés.
 - `prime eval` détaille chaque terme, en milieu de partie et en finale.
+
+### Tournois automatisés (v0.7)
+
+- **Matchs entre versions** : `tournament/match.sh` fait jouer deux versions
+  de Prime l'une contre l'autre, arbitrées par
+  [cutechess-cli](https://github.com/cutechess/cutechess). Une version est une
+  révision git (`v0.6.0`, `main`, un commit), l'arbre de travail ou un
+  exécutable ; chaque révision est compilée une fois, puis gardée en cache.
+- **Ouvertures équilibrées** : `prime openings` tire des positions de début de
+  partie (8 demi-coups, chacun proche du meilleur coup), gardées si une
+  recherche plus profonde les juge équilibrées. Le livre
+  `tournament/openings.epd` en contient 5000 ; chaque ouverture est jouée deux
+  fois, couleurs inversées.
+- **Résultats chiffrés** : écart d'Elo avec son intervalle de confiance, ou
+  test séquentiel (SPRT) qui s'arrête dès que les parties ont tranché ; bilan
+  des fins de partie anormales (temps dépassé, coup illégal, plantage).
 
 ## Compiler
 
@@ -536,8 +557,9 @@ v0.6, soit 72 % des points, environ **+164 Elo** (intervalle de confiance à
 répétition, 7 faute de matériel et 3 par la règle des 50 coups. Ce sont les
 mêmes ouvertures que pour le match de la v0.5 contre la v0.4 (détails plus
 bas). Les parties ont été arbitrées par un petit programme de développement,
-hors du dépôt ; les tournois automatisés avec cutechess-cli restent prévus en
-v1.0.
+hors du dépôt. Rejoué en v0.7 avec cutechess-cli, sur 1000 parties à 10 s
+plus 0,1 s par coup, ce match donne +242 Elo à la v0.6 (voir
+[Tournois](#tournois)).
 
 **Fou et cavalier.** Pour mater avec roi, fou et cavalier contre roi seul, il
 faut pousser le roi adverse dans un coin de la couleur du fou, bien au-delà de
@@ -610,6 +632,193 @@ milieu d'un échange : les +315 de Kiwipete en v0.3 venaient de la variante
 dame, sans voir la reprise.
 
 </details>
+
+### Tournois
+
+`tournament/match.sh` fait jouer deux versions de Prime l'une contre l'autre
+et en tire l'écart d'Elo. L'arbitre est
+[cutechess-cli](https://github.com/cutechess/cutechess), à installer à part :
+des versions compilées pour Windows, macOS et Linux sont publiées sur sa page
+[Releases](https://github.com/cutechess/cutechess/releases) (Prime est testé
+avec la 1.5.1). Le script le cherche dans le `PATH`, ou à l'endroit
+qu'indique la variable `CUTECHESS`. Il fonctionne sous Linux, sous macOS et,
+sous Windows, dans Git Bash (installé avec Git) :
+
+```sh
+export CUTECHESS=/c/outils/cutechess/cutechess-cli.exe   # s'il n'est pas dans le PATH
+tournament/match.sh v0.6.0 v0.5.0
+```
+
+Une version est une révision git (tag, branche, commit), `.` pour l'arbre de
+travail, ou le chemin d'un exécutable. Par défaut, le match compte 1000
+parties à 10 s plus 0,1 s par coup, jouées par autant de parties simultanées
+que de processeurs moins un, avec 16 Mo de table de transposition par moteur ;
+`--games`, `--tc`, `--concurrency` et `--hash` changent ces réglages (détails
+avec `--help`). Chaque partie part d'une ouverture tirée au hasard dans
+`tournament/openings.epd`, jouée deux fois en inversant les couleurs.
+
+Le script affiche la sortie de cutechess-cli : une ligne au début et à la fin
+de chaque partie, le score après chacune et, toutes les 50 parties, l'écart
+d'Elo. Début et fin du match de la v0.6 contre la v0.5 (sur 8 processeurs,
+donc 7 parties à la fois) :
+
+```text
+Match:        v0.6.0 vs v0.5.0
+Games:        1000 at 10+0.1, 7 at a time, hash 16 MB
+Openings:     C:/Users/Utilisateur/Documents/[ Prime ]/tournament/openings.epd (5000 positions)
+Results:      C:/Users/Utilisateur/Documents/[ Prime ]/tournament/results/20261204-194327_v0.6.0_vs_v0.5.0.pgn
+Indexing opening suite...
+…
+Score of v0.6.0 vs v0.5.0: 718 - 116 - 166  [0.801] 1000
+...      v0.6.0 playing White: 365 - 51 - 84  [0.814] 500
+...      v0.6.0 playing Black: 353 - 65 - 82  [0.788] 500
+...      White vs Black: 430 - 404 - 166  [0.513] 1000
+Elo difference: 241.9 +/- 23.2, LOS: 100.0 %, DrawRatio: 16.6 %
+SPRT: llr 0 (0.0%), lbound -inf, ubound inf
+
+Player: v0.6.0
+   "Draw by 3-fold repetition": 68
+   "Draw by adjudication": 31
+   "Draw by fifty moves rule": 12
+   "Draw by insufficient mating material": 54
+   "Draw by stalemate": 1
+   "Loss: Black loses on time": 1
+   "Loss: Black wins by adjudication": 50
+   "Loss: White loses on time": 1
+   "Loss: White wins by adjudication": 64
+   "Win: Black loses on time": 1
+   "Win: Black mates": 6
+   "Win: Black wins by adjudication": 345
+   "Win: White loses on time": 2
+   "Win: White mates": 3
+   "Win: White wins by adjudication": 361
+Player: v0.5.0
+…
+Finished match
+
+Games saved: 1000, in C:/Users/Utilisateur/Documents/[ Prime ]/tournament/results/20261204-194327_v0.6.0_vs_v0.5.0.pgn
+Games not ended on the board:
+    851 adjudication
+      5 time forfeit
+warning: some games did not end normally (see above and C:/Users/Utilisateur/Documents/[ Prime ]/tournament/results/20261204-194327_v0.6.0_vs_v0.5.0.log)
+```
+
+`Score of` donne les victoires, défaites et nulles de la première version, sa
+part des points et le nombre de parties : **+718 −116 =166**, 80,1 % des
+points pour la v0.6. `Elo difference` est l'écart estimé, **+242 Elo**, suivi
+de la demi-largeur de son intervalle de confiance à 95 % (de +219 à +265 ;
+le match de la v0.6, à 100 ms par coup, avait mesuré +164, de +118 à +217).
+`LOS` (*likelihood of superiority*) est la probabilité que la première version
+soit vraiment la plus forte, `DrawRatio` la part des nulles ; la ligne `SPRT`
+ne sert qu'avec `--sprt`. Viennent ensuite les fins de partie de chaque
+moteur, puis le bilan du script, qui relève les parties terminées autrement
+que sur l'échiquier.
+
+Les 5 pertes au temps de ce match (2 pour la v0.6, 3 pour la v0.5) ne
+viennent pas des moteurs : toutes ont eu lieu dans la même minute, pendant un
+blocage de la machine de quelques secondes, alors que Windows mettait à jour
+une application. Sur les 124 689 coups du match, 39 seulement ont dépassé de
+plus de 0,1 s la limite que s'impose Prime : tous pendant ce blocage ou un
+second, une demi-heure plus tard (installation de mises à jour Windows),
+dans les deux moteurs et dans plusieurs parties à la fois. Ailleurs, la pendule de la
+v0.6 n'est descendue sous la seconde que dans 5 parties très longues (de 114
+à 216 coups), et jamais sous 0,7 s. Pendant un match, mieux vaut laisser la
+machine au repos ; le PGN, qui note le temps de chaque coup, permet
+d'examiner toute partie signalée.
+
+**Progression des versions.** Chaque version contre la précédente, avec les
+réglages par défaut, sur 400 parties (1000 pour la v0.6) :
+
+| match            | parties |          score |  points |        Elo |
+|------------------|--------:|---------------:|--------:|-----------:|
+| v0.4 contre v0.3 |     400 |     +394 −1 =5 |  99,1 % | +822 ± 209 |
+| v0.5 contre v0.4 |     400 |   +320 −20 =60 |  87,5 % |  +338 ± 42 |
+| v0.6 contre v0.5 |    1000 | +718 −116 =166 |  80,1 % |  +242 ± 23 |
+| v0.7 contre v0.6 |     400 | +123 −105 =172 |  52,2 % |   +16 ± 26 |
+
+Plus le score s'éloigne de 50 %, moins l'écart d'Elo est précis : contre la
+v0.3, la v0.4 gagne presque toutes ses parties, et ses +822 Elo ne sont qu'un
+ordre de grandeur. Le dernier match sert de témoin : la v0.7 ne change ni la
+recherche ni l'évaluation (le benchmark visite les mêmes 9 825 141 nœuds), les
+deux moteurs ont donc la même force, et l'écart mesuré n'est que du hasard :
+son intervalle, de −10 à +41 Elo, contient 0. Ce match a lui aussi connu 4
+pertes au temps (3 pour la v0.6, 1 pour la v0.7), toutes en moins de deux
+secondes, pendant un nouveau blocage de la machine : dans les parties alors en
+cours, les deux moteurs, pourtant identiques, ont dépassé ensemble leur
+limite, jusqu'à réfléchir 3,6 s au lieu de 0,6 s au plus. Les matchs de la
+v0.4 et de la v0.5 n'en ont eu aucune.
+
+**Test séquentiel (SPRT).** Pour savoir si une modification fait gagner des
+points, un test séquentiel vaut mieux qu'un nombre fixe de parties : il
+s'arrête dès que les parties ont tranché, d'autant plus vite que l'écart est
+grand. `--sprt 0,10` oppose deux hypothèses : H0, la première version n'a pas
+d'avance ; H1, elle a au moins 10 Elo d'avance. Le match s'arrête dès que
+l'une des deux est acceptée (avec 5 % de risque d'erreur de chaque côté), ou
+au bout de `--games` parties.
+
+```sh
+tournament/match.sh --sprt 0,10 v0.6.0 v0.5.0
+```
+
+```text
+Match:        v0.6.0 vs v0.5.0
+Games:        1000 at 10+0.1, 7 at a time, hash 16 MB, SPRT [0,10]
+…
+Score of v0.6.0 vs v0.5.0: 33 - 6 - 11  [0.770] 50
+…
+SPRT: llr 1.11 (37.7%), lbound -2.94, ubound 2.94
+…
+Score of v0.6.0 vs v0.5.0: 67 - 11 - 22  [0.780] 100
+…
+SPRT: llr 2.35 (79.7%), lbound -2.94, ubound 2.94
+…
+Finished game 128 (v0.5.0 vs v0.6.0): * {No result}
+Score of v0.6.0 vs v0.5.0: 84 - 13 - 26  [0.789] 123
+...      v0.6.0 playing White: 42 - 7 - 12  [0.787] 61
+...      v0.6.0 playing Black: 42 - 6 - 14  [0.790] 62
+...      White vs Black: 48 - 49 - 26  [0.496] 123
+Elo difference: 228.7 +/- 63.4, LOS: 100.0 %, DrawRatio: 21.1 %
+SPRT: llr 2.97 (100.8%), lbound -2.94, ubound 2.94 - H1 was accepted
+…
+Games saved: 123, in C:/Users/Utilisateur/Documents/[ Prime ]/tournament/results/20261204-215913_v0.6.0_vs_v0.5.0.pgn
+Games not ended on the board:
+    104 adjudication
+```
+
+Ici, 123 parties ont suffi : un peu plus de 8 minutes, contre environ une heure
+pour les 1000 parties du match complet. `llr` est le logarithme du rapport de
+vraisemblance entre H1 et H0, recalculé après chaque partie ; le match
+s'arrête dès qu'il sort de l'intervalle entre `lbound` et `ubound` (±2,94,
+soit ln 19, pour 5 % de risque d'erreur de chaque côté), et le pourcentage
+indique le chemin parcouru vers la borne. Le SPRT tranche entre les deux
+hypothèses mais ne mesure pas l'écart : l'estimation qui l'accompagne,
++229 ± 63 Elo, est bien moins précise que celle du match complet
+(+242 ± 23). Les 6 parties en cours au moment de la décision sont
+interrompues : cutechess-cli les compte comme « No result », et le script ne
+les enregistre pas.
+
+**Ouvertures.** Le livre a été tiré par Prime lui-même, avec la graine 1 (le
+détail du tirage est dans les choix techniques, plus bas) :
+
+```sh
+prime openings 5000 1 > tournament/openings.epd
+```
+
+```text
+5000 positions in 1569.2 s (seed 1)
+```
+
+Soit environ 0,3 s par position. Dans un terminal, la progression s'affiche au
+fur et à mesure (sur la sortie d'erreur), et chaque position est écrite dès
+qu'elle est trouvée : une génération interrompue garde ce qu'elle a produit.
+Une ligne par position, au format EPD (la FEN sans les compteurs de coups) ;
+les premières :
+
+```text
+r1bqkbnr/ppp2pp1/2npp2p/3N4/4P3/5N2/PPPP1PPP/R1BQKB1R w KQkq -
+r1b1kb1r/ppp1pppp/2n2n2/3q4/3P1B2/8/PPP2PPP/RN1QKBNR w KQkq -
+r1bqkb1r/ppp1pppp/2n5/3pP3/3Pn3/2N5/PPP2PPP/R1BQKBNR w KQkq -
+```
 
 ## Tests
 
@@ -701,7 +910,13 @@ assertions de debug actives. Ils prennent quelques secondes et couvrent :
   ferait une interface graphique, et piloté par son entrée et sa sortie
   standard (échange initial, courte partie, `stop` et `isready` pendant une
   recherche infinie, coup à la pendule rendu à temps, fin de l'entrée sans
-  `quit`).
+  `quit`) ;
+- **ouvertures** : positions légales, distinctes, sans échec et avec des coups
+  à jouer ; même graine, mêmes positions, autre graine, autres positions ;
+  seuls les coups proches du meilleur sont tirés ; format EPD ; tirages
+  uniformes. De bout en bout (`tests/openings.rs`), `prime openings` écrit une
+  position EPD par ligne, toujours les mêmes pour une graine donnée, et refuse
+  les arguments invalides.
 
 ## Résultats perft : attendu et obtenu
 
@@ -785,7 +1000,7 @@ valeurs attendues.
 ```text
 src/
 ├── lib.rs            déclaration des modules, nom, version et auteur du moteur
-├── main.rs           exécutable : mode UCI, search, eval, perft, perft-suite, bench
+├── main.rs           exécutable : mode UCI, search, eval, perft, perft-suite, bench, openings
 ├── types.rs          Color, PieceType, Piece, Square, CastlingRights, description des roques
 ├── bitboard.rs       Bitboard (u64), constantes de colonnes, rangées et couleurs de cases, itération sur les cases
 ├── attacks/
@@ -812,10 +1027,16 @@ src/
 │   ├── ordering.rs   tri des coups (coup de la table, MVV-LVA, killers, historique)
 │   └── tests.rs      tests de la recherche (comparaison au minimax, tactique, limites)
 ├── timeman.rs        gestion du temps : budget de chaque coup
-└── uci.rs            protocole UCI, recherche dans un fil d'exécution à part
+├── uci.rs            protocole UCI, recherche dans un fil d'exécution à part
+└── openings.rs       positions d'ouverture équilibrées pour les tournois (EPD)
 tests/
 ├── perft.rs          tests perft (positions CPW et positions pièges)
-└── uci.rs            tests UCI de bout en bout, sur le programme compilé
+├── uci.rs            tests UCI de bout en bout, sur le programme compilé
+└── openings.rs       tests de la commande prime openings, sur le programme compilé
+tournament/
+├── match.sh          match entre deux versions de Prime, arbitré par cutechess-cli
+├── openings.epd      livre de 5000 ouvertures équilibrées
+└── results/          parties (PGN) et sorties de cutechess-cli, ignorées par git
 ```
 
 Quelques choix techniques :
@@ -958,8 +1179,30 @@ Quelques choix techniques :
 - **Réglages non mesurés.** Les seuils et formules des élagages sont des
   valeurs courantes, et les valeurs des termes d'évaluation de la v0.6 ont été
   choisies à la main : rien n'a encore été ajusté pour Prime, seul l'effet
-  d'ensemble est mesuré, en parties contre la version précédente. Un réglage
-  fin sera possible avec les tournois automatisés de la v1.0.
+  d'ensemble est mesuré, en parties contre la version précédente. Les tournois
+  automatisés de la v0.7 permettent désormais de mesurer chaque réglage.
+- **Ouvertures tirées par le moteur.** Chacun des 8 demi-coups est tiré au
+  hasard parmi les coups qu'une recherche à la profondeur 4 juge à moins de
+  0,40 pion du meilleur : les ouvertures sont variées, sans coup absurde. La
+  position obtenue n'est gardée que si une recherche à la profondeur 10 la
+  juge équilibrée (à 0,50 pion près) et si elle n'a pas déjà été tirée. Le
+  tirage (xorshift64, graine dispersée par splitmix64) ne dépend que de la
+  graine : `prime openings 5000 1` redonne exactement le livre du dépôt, avec
+  la même évaluation.
+- **Parties par paires.** Chaque ouverture est jouée deux fois, couleurs
+  inversées : une ouverture déséquilibrée profite aux deux moteurs à tour de
+  rôle, et l'écart mesuré tient au jeu, pas au tirage des ouvertures.
+- **Adjudications prudentes.** cutechess-cli déclare nulle une partie où les
+  deux moteurs voient moins de 0,10 pion d'écart pendant 8 coups après le
+  40ᵉ (prises et coups de pion remettent le compte à zéro), et perdue celle où
+  les deux voient le même camp mener de plus de 6 pions pendant 3 coups. Les
+  parties dont l'issue ne fait plus de doute sont ainsi écourtées.
+- **Révisions compilées depuis git.** `tournament/match.sh` extrait la
+  révision demandée (`git archive`) et la compile avec son propre
+  `Cargo.toml` ; l'exécutable est gardé sous le hash du commit, dans
+  `target/tournament/`. L'arbre de travail est compilé puis copié, pour
+  qu'une compilation lancée pendant un match ne remplace pas l'exécutable en
+  cours d'utilisation.
 - **Prête pour la suite.** Les coups tiennent sur 16 bits (entrées de table
   compactes) et le moteur de recherche (`Searcher`) conserve sa table d'une
   recherche à l'autre.
@@ -973,5 +1216,8 @@ Quelques choix techniques :
 | v0.3 | protocole UCI complet (`uci`, `isready`, `position`, `go`, `stop`, `quit`), gestion du temps |
 | v0.4 | approfondissement itératif, tri des coups (MVV-LVA), table de transposition, recherche de quiescence |
 | v0.5 | coups killers, historique, réductions des coups tardifs, coup nul |
-| **v0.6** | évaluation raffinée : structure de pions, pions passés, mobilité, sécurité du roi, finales (**cette version**) |
-| v1.0 | réseau NNUE, multithread, tournois automatisés avec cutechess-cli |
+| v0.6 | évaluation raffinée : structure de pions, pions passés, mobilité, sécurité du roi, finales |
+| **v0.7** | tournois automatisés avec cutechess-cli : matchs entre versions, SPRT, livre d'ouvertures (**cette version**) |
+| v0.8 | recherche multithread |
+| v0.9 | réseau NNUE fait maison : parties de Prime contre lui-même, entraînement en Rust, réseau intégré à l'exécutable |
+| v1.0 | finitions : licence, documentation, version publiable |

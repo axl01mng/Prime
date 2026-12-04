@@ -3,14 +3,17 @@
 //! Sans argument (ou avec `uci`), le moteur dialogue en UCI sur l'entrée et la
 //! sortie standard. Les autres commandes servent au développement : recherche
 //! et évaluation d'une position, perft détaillé (« divide »), suite de
-//! positions de référence et benchmark.
+//! positions de référence, benchmark et positions d'ouverture pour les
+//! tournois.
 
 use std::env;
+use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use prime::board::Board;
 use prime::eval::{evaluate, evaluate_detailed, Score, MAX_PHASE, SCALE_NORMAL};
+use prime::openings::{OpeningSettings, Openings};
 use prime::perft::{divide, perft, REFERENCE_POSITIONS};
 use prime::search::{Limits, Searcher, UciScore, MAX_DEPTH};
 use prime::{uci, ENGINE_NAME, ENGINE_VERSION};
@@ -26,6 +29,8 @@ Usage:
                                perft with the node count of each move (divide)
   prime perft-suite            check the Chess Programming Wiki reference positions
   prime bench [perft | search] speed benchmarks (both by default)
+  prime openings <count> [<seed>]
+                               balanced opening positions (EPD) for tournaments
   prime help                   show this help
   prime version                show the version
 
@@ -49,6 +54,7 @@ fn main() -> ExitCode {
         Some("perft") => cmd_perft(rest),
         Some("perft-suite") => cmd_perft_suite(),
         Some("bench") => cmd_bench(rest),
+        Some("openings") => cmd_openings(rest),
         Some("help" | "--help" | "-h") => {
             println!("{ENGINE_NAME} {ENGINE_VERSION}\n\n{USAGE}");
             ExitCode::SUCCESS
@@ -387,6 +393,60 @@ fn bench_perft() -> ExitCode {
         eprintln!("error: some node counts differ from the reference values");
         ExitCode::FAILURE
     }
+}
+
+/// Graine de `prime openings` quand aucune n'est donnée.
+const DEFAULT_OPENINGS_SEED: u64 = 1;
+
+/// `prime openings <count> [<seed>]` : positions d'ouverture équilibrées pour
+/// les tournois, une par ligne au format EPD sur la sortie standard ; la
+/// progression s'affiche sur la sortie d'erreur. Chaque ligne est écrite dès
+/// qu'elle est trouvée : une génération interrompue garde ses positions.
+fn cmd_openings(args: &[String]) -> ExitCode {
+    let count = args.first().and_then(|arg| arg.parse::<usize>().ok());
+    let seed = match args.get(1) {
+        None => Some(DEFAULT_OPENINGS_SEED),
+        Some(arg) => arg.parse::<u64>().ok(),
+    };
+    let (Some(count), Some(seed), None) = (count, seed, args.get(2)) else {
+        eprintln!("usage: prime openings <count> [<seed>]");
+        return ExitCode::from(2);
+    };
+    prime::init();
+
+    let progress = std::io::stderr().is_terminal();
+    let start = Instant::now();
+    let mut stdout = std::io::stdout().lock();
+    let mut written = 0;
+    for position in Openings::new(seed, OpeningSettings::default()).take(count) {
+        if let Err(err) = writeln!(stdout, "{position}") {
+            // Lecteur parti (`prime openings 100 | head`) : rien d'anormal.
+            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+        written += 1;
+        if progress {
+            eprint!(
+                "\r{written}/{count} positions, {:.0} s",
+                start.elapsed().as_secs_f64()
+            );
+        }
+    }
+    if progress {
+        eprintln!();
+    }
+    eprintln!(
+        "{written} positions in {:.1} s (seed {seed})",
+        start.elapsed().as_secs_f64()
+    );
+    if written < count {
+        eprintln!("error: no new balanced position found, stopped after {written}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 /// Vitesse lisible, par exemple « 152.3 Mnps ».

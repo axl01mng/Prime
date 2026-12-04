@@ -1,0 +1,4 @@
+# Les scripts shell et les fichiers de positions gardent des fins de ligne
+# LF sur toutes les plateformes : bash refuse les scripts en CRLF.
+*.sh text eol=lf
+*.epd text eol=lf
