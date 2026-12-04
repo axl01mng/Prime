@@ -26,6 +26,11 @@ pub const RANK_6: Bitboard = RANK_1 << 40;
 pub const RANK_7: Bitboard = RANK_1 << 48;
 pub const RANK_8: Bitboard = RANK_1 << 56;
 
+/// Cases blanches (b1, d1… a2, c2…) ; a1 est une case noire.
+pub const LIGHT_SQUARES: Bitboard = 0x55AA_55AA_55AA_55AA;
+/// Cases noires.
+pub const DARK_SQUARES: Bitboard = !LIGHT_SQUARES;
+
 /// Colonne `file` (0 = colonne a).
 #[inline]
 pub const fn file_bb(file: u8) -> Bitboard {
@@ -137,6 +142,19 @@ mod tests {
             RANK_2 | RANK_3 | RANK_5 | RANK_6 | RANK_7,
             !(RANK_1 | RANK_4 | RANK_8)
         );
+    }
+
+    #[test]
+    fn square_colors() {
+        // Une case est blanche quand la somme colonne + rangée est impaire.
+        for sq in Square::all() {
+            let light = (sq.file() + sq.rank()) % 2 == 1;
+            assert_eq!(LIGHT_SQUARES & sq.bb() != 0, light, "{sq}");
+            assert_eq!(DARK_SQUARES & sq.bb() != 0, !light, "{sq}");
+        }
+        assert_ne!(DARK_SQUARES & Square::A1.bb(), 0);
+        assert_ne!(LIGHT_SQUARES & Square::H1.bb(), 0);
+        assert_eq!(LIGHT_SQUARES.count_ones(), 32);
     }
 
     #[test]

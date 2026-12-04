@@ -1,24 +1,39 @@
 //! Évaluation statique d'une position.
 //!
-//! En v0.2, l'évaluation additionne deux termes :
-//! - le **matériel** : pion 100, cavalier 320, fou 330, tour 500, dame 900
-//!   (valeurs de la « Simplified Evaluation Function », voir [`psqt`]) ;
-//! - la **position** des pièces, lue dans des tables (une valeur par case).
+//! L'évaluation additionne des termes calculés pour chaque camp, chacun avec
+//! une valeur de milieu de partie et une valeur de finale :
 //!
-//! Chaque terme a une valeur de milieu de partie et une valeur de finale ; les
-//! deux sont interpolées selon la phase de jeu, mesurée par les pièces encore
-//! sur l'échiquier (« tapered evaluation »). Seul le roi change de table selon
-//! la phase : on évite ainsi le saut brutal qu'impose un critère « finale /
-//! pas finale ».
+//! | terme                                              | module    | depuis |
+//! |----------------------------------------------------|-----------|--------|
+//! | matériel                                           | ce module | v0.2   |
+//! | tables de position                                 | `psqt`    | v0.2   |
+//! | structure de pions, pions passés                   | `pawns`   | v0.6   |
+//! | mobilité, paire de fous, tours sur colonne ouverte | `pieces`  | v0.6   |
+//! | sécurité du roi : bouclier de pions, attaques      | `king`    | v0.6   |
+//!
+//! Les deux valeurs sont interpolées selon la phase de jeu, mesurée par les
+//! pièces encore sur l'échiquier (« tapered evaluation ») : on évite ainsi le
+//! saut brutal qu'impose un critère « finale / pas finale ». Le module
+//! `endgame` corrige enfin le résultat dans certaines finales : il le réduit
+//! quand le camp qui mène ne peut pas gagner, ou difficilement, et il guide le
+//! mat d'un roi seul.
+//!
+//! Les valeurs des termes ajoutés en v0.6 sont choisies à la main, sans
+//! réglage automatique.
 
+mod endgame;
+mod king;
+mod pawns;
+mod pieces;
 mod psqt;
 
-use std::ops::{Add, AddAssign, Neg, Sub, SubAssign};
+use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
-use crate::bitboard::squares;
+use crate::bitboard::{squares, Bitboard};
 use crate::board::Board;
-use crate::types::{Color, PieceType};
+use crate::types::{Color, PieceType, Square};
 
+pub use endgame::SCALE_NORMAL;
 pub use psqt::psqt;
 
 /// Une valeur en centipions (100 = un pion).
@@ -85,6 +100,14 @@ impl Neg for Score {
     }
 }
 
+impl Mul<Value> for Score {
+    type Output = Score;
+    #[inline]
+    fn mul(self, rhs: Value) -> Score {
+        Score::new(self.mg * rhs, self.eg * rhs)
+    }
+}
+
 /// Valeur matérielle de chaque type de pièce, dans l'ordre de
 /// [`PieceType::index`]. Le roi compte pour 0 : les deux rois sont toujours
 /// présents, leur valeur s'annulerait.
@@ -113,49 +136,109 @@ pub fn game_phase(board: &Board) -> i32 {
     phase.min(MAX_PHASE)
 }
 
-/// Détail d'une évaluation, du point de vue des blancs (positif = avantage
-/// blanc).
+/// Détail d'une évaluation, terme par terme, du point de vue des blancs
+/// (positif = avantage blanc) : chaque terme est la valeur des blancs moins
+/// celle des noirs.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Evaluation {
-    /// Matériel des blancs moins celui des noirs.
+    /// Matériel ; il ne dépend pas de la phase de jeu.
     pub material: Value,
-    /// Bonus de position des blancs moins ceux des noirs.
-    pub positional: Score,
+    /// Tables de position.
+    pub psqt: Score,
+    /// Pions doublés, isolés et arriérés.
+    pub pawn_structure: Score,
+    /// Pions passés.
+    pub passed_pawns: Score,
+    /// Mobilité des cavaliers, fous, tours et dames.
+    pub mobility: Score,
+    /// Paire de fous, tours sur colonne ouverte ou demi-ouverte.
+    pub pieces: Score,
+    /// Sécurité du roi : bouclier de pions, attaques adverses sur sa zone.
+    pub king_safety: Score,
     /// Phase de jeu (voir [`game_phase`]).
     pub phase: i32,
-    /// Évaluation finale : matériel + position interpolée selon la phase.
+    /// Facteur d'échelle de la finale, sur [`SCALE_NORMAL`] : 0 quand le camp
+    /// qui mène ne peut pas gagner (roi et pièce mineure contre roi…), moins
+    /// de [`SCALE_NORMAL`] quand il gagne difficilement.
+    pub scale: i32,
+    /// Bonus « mop-up » pour mater un roi seul.
+    pub mop_up: Value,
+    /// Évaluation finale : somme des termes interpolée selon la phase,
+    /// multipliée par le facteur d'échelle, plus le mop-up.
     pub value: Value,
+}
+
+impl Evaluation {
+    /// Somme des termes, avant interpolation selon la phase.
+    pub fn total(&self) -> Score {
+        Score::new(self.material, self.material)
+            + self.psqt
+            + self.pawn_structure
+            + self.passed_pawns
+            + self.mobility
+            + self.pieces
+            + self.king_safety
+    }
+}
+
+/// Termes d'un camp, de son propre point de vue.
+struct SideTerms {
+    material: Value,
+    psqt: Score,
+    pawns: pawns::PawnTerms,
+    pieces: pieces::PieceTerms,
+    shelter: Score,
+}
+
+fn side_terms(board: &Board, us: Color) -> SideTerms {
+    let mut material = 0;
+    let mut positional = Score::ZERO;
+    for kind in PieceType::ALL {
+        let bb = board.colored_pieces(us, kind);
+        material += piece_value(kind) * bb.count_ones() as Value;
+        for sq in squares(bb) {
+            positional += psqt(us, kind, sq);
+        }
+    }
+    SideTerms {
+        material,
+        psqt: positional,
+        pawns: pawns::evaluate(board, us),
+        pieces: pieces::evaluate(board, us),
+        shelter: king::shelter(board, us),
+    }
 }
 
 /// Évaluation détaillée, du point de vue des blancs.
 pub fn evaluate_detailed(board: &Board) -> Evaluation {
-    let mut material = 0;
-    let mut positional = Score::ZERO;
-    for color in Color::ALL {
-        let mut own_material = 0;
-        let mut own_positional = Score::ZERO;
-        for kind in PieceType::ALL {
-            let bb = board.colored_pieces(color, kind);
-            own_material += piece_value(kind) * bb.count_ones() as Value;
-            for sq in squares(bb) {
-                own_positional += psqt(color, kind, sq);
-            }
-        }
-        if color == Color::White {
-            material += own_material;
-            positional += own_positional;
-        } else {
-            material -= own_material;
-            positional -= own_positional;
-        }
+    let white = side_terms(board, Color::White);
+    let black = side_terms(board, Color::Black);
+    let mut detail = Evaluation {
+        material: white.material - black.material,
+        psqt: white.psqt - black.psqt,
+        pawn_structure: white.pawns.structure - black.pawns.structure,
+        passed_pawns: white.pawns.passed - black.pawns.passed,
+        mobility: white.pieces.mobility - black.pieces.mobility,
+        pieces: white.pieces.bonus - black.pieces.bonus,
+        // L'attaque d'un camp sur le roi adverse compte contre ce roi.
+        king_safety: (white.shelter - black.pieces.king_attack)
+            - (black.shelter - white.pieces.king_attack),
+        phase: game_phase(board),
+        scale: SCALE_NORMAL,
+        mop_up: endgame::mop_up(board, Color::White) - endgame::mop_up(board, Color::Black),
+        value: 0,
+    };
+    let tapered = detail.total().taper(detail.phase);
+    // Le facteur d'échelle se calcule pour le camp qui mène.
+    if tapered > 0 {
+        detail.scale = endgame::scale_factor(board, Color::White);
+    } else if tapered < 0 {
+        detail.scale = endgame::scale_factor(board, Color::Black);
     }
-    let phase = game_phase(board);
-    Evaluation {
-        material,
-        positional,
-        phase,
-        value: material + positional.taper(phase),
-    }
+    // Division tronquée vers zéro : le résultat reste exactement opposé pour
+    // la position symétrique.
+    detail.value = tapered * detail.scale / SCALE_NORMAL + detail.mop_up;
+    detail
 }
 
 /// Évaluation de la position du point de vue du camp au trait (positif = le
@@ -168,61 +251,125 @@ pub fn evaluate(board: &Board) -> Value {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Outils communs aux termes
+// ---------------------------------------------------------------------------
+
+/// Rangées strictement devant la rangée `rank`, du point de vue de `color`.
+#[inline]
+fn forward_ranks(color: Color, rank: u8) -> Bitboard {
+    match color {
+        Color::White if rank < 7 => u64::MAX << (8 * (rank + 1)),
+        Color::Black if rank > 0 => u64::MAX >> (8 * (8 - rank)),
+        _ => 0,
+    }
+}
+
+/// Rangée de `sq` vue du camp `color` : 0 pour sa première rangée, 7 pour la
+/// dernière.
+#[inline]
+fn relative_rank(color: Color, sq: Square) -> usize {
+    match color {
+        Color::White => sq.rank() as usize,
+        Color::Black => 7 - sq.rank() as usize,
+    }
+}
+
+/// Distance entre deux cases en coups de roi.
+#[inline]
+fn distance(a: Square, b: Square) -> Value {
+    let files = (a.file() as Value - b.file() as Value).abs();
+    let ranks = (a.rank() as Value - b.rank() as Value).abs();
+    files.max(ranks)
+}
+
+/// FEN de la position symétrique : rangées retournées et couleurs échangées
+/// (y compris le trait, les roques et la prise en passant). Sert aux tests de
+/// symétrie de tous les termes.
+#[cfg(test)]
+fn mirror_fen(fen: &str) -> String {
+    let fields: Vec<&str> = fen.split_whitespace().collect();
+    let swap_case = |c: char| {
+        if c.is_ascii_uppercase() {
+            c.to_ascii_lowercase()
+        } else {
+            c.to_ascii_uppercase()
+        }
+    };
+    let placement: Vec<String> = fields[0]
+        .split('/')
+        .rev()
+        .map(|rank| rank.chars().map(swap_case).collect())
+        .collect();
+    let side = if fields[1] == "w" { "b" } else { "w" };
+    let castling: String = if fields[2] == "-" {
+        "-".to_string()
+    } else {
+        // Ordre canonique « KQkq » une fois les couleurs échangées.
+        let swapped: String = fields[2].chars().map(swap_case).collect();
+        "KQkq".chars().filter(|&c| swapped.contains(c)).collect()
+    };
+    let ep = match fields[3] {
+        "-" => "-".to_string(),
+        square => {
+            let file = &square[..1];
+            let rank = if &square[1..] == "3" { "6" } else { "3" };
+            format!("{file}{rank}")
+        }
+    };
+    format!(
+        "{} {side} {castling} {ep} {}",
+        placement.join("/"),
+        fields[4..].join(" ")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// FEN de la position symétrique : rangées retournées et couleurs
-    /// échangées (y compris le trait, les roques et la prise en passant).
-    fn mirror_fen(fen: &str) -> String {
-        let fields: Vec<&str> = fen.split_whitespace().collect();
-        let swap_case = |c: char| {
-            if c.is_ascii_uppercase() {
-                c.to_ascii_lowercase()
-            } else {
-                c.to_ascii_uppercase()
-            }
-        };
-        let placement: Vec<String> = fields[0]
-            .split('/')
-            .rev()
-            .map(|rank| rank.chars().map(swap_case).collect())
-            .collect();
-        let side = if fields[1] == "w" { "b" } else { "w" };
-        let castling: String = if fields[2] == "-" {
-            "-".to_string()
-        } else {
-            // Ordre canonique « KQkq » une fois les couleurs échangées.
-            let swapped: String = fields[2].chars().map(swap_case).collect();
-            "KQkq".chars().filter(|&c| swapped.contains(c)).collect()
-        };
-        let ep = match fields[3] {
-            "-" => "-".to_string(),
-            square => {
-                let file = &square[..1];
-                let rank = if &square[1..] == "3" { "6" } else { "3" };
-                format!("{file}{rank}")
-            }
-        };
-        format!(
-            "{} {side} {castling} {ep} {}",
-            placement.join("/"),
-            fields[4..].join(" ")
-        )
+    fn board(fen: &str) -> Board {
+        Board::from_fen(fen).unwrap_or_else(|err| panic!("{fen} : {err}"))
     }
 
     fn eval_fen(fen: &str) -> Value {
-        evaluate(&Board::from_fen(fen).unwrap_or_else(|err| panic!("{fen} : {err}")))
+        evaluate(&board(fen))
     }
+
+    /// Positions variées : ouvertures, milieux de partie, finales qui
+    /// sollicitent chacun des termes.
+    const POSITIONS: [&str; 12] = [
+        "4k3/8/8/3q4/4P3/8/8/4K3 w - - 0 1",
+        "8/5k2/8/3K4/8/8/2P5/8 b - - 3 60",
+        "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/3P1N2/PPP2PPP/RNBQK2R w KQkq - 1 5",
+        // Attaque sur le roi noir roqué.
+        "r1bq1rk1/ppp2ppp/2n5/3np1N1/2B5/8/PPPP1PPP/RNBQK2R w KQ - 0 7",
+        // Pions doublés, isolés, arriérés et passés.
+        "4k3/1p3pp1/p2p4/3P4/2P2P1p/P7/6PP/4K3 w - - 0 30",
+        // Tours sur colonnes ouvertes, paire de fous contre fou et cavalier.
+        "2r2rk1/pp3ppp/2n1b3/8/8/2B3P1/PP2PPBP/R4RK1 w - - 0 18",
+        // Fous de couleurs opposées.
+        "4k3/5p2/8/3b4/8/2B5/5PP1/6K1 w - - 0 40",
+        // Tour contre fou, sans pion.
+        "8/8/3k4/8/2b5/8/8/R3K3 w - - 0 1",
+        // Mat à donner : dame, fou et cavalier, deux cavaliers.
+        "8/8/8/3k4/8/8/7Q/4K3 b - - 0 1",
+        "8/8/8/4k3/8/8/8/2N1KB2 w - - 0 1",
+        "8/8/8/4k3/8/8/8/1N2K1N1 w - - 0 1",
+        // Roi et fou contre roi et pion.
+        "8/8/3k4/8/8/2p5/8/3BK3 w - - 0 1",
+    ];
 
     #[test]
     fn startpos_is_balanced() {
-        let board = Board::startpos();
-        let detail = evaluate_detailed(&board);
+        let detail = evaluate_detailed(&Board::startpos());
         assert_eq!(detail.material, 0);
-        assert_eq!(detail.positional, Score::ZERO);
+        assert_eq!(detail.total(), Score::ZERO);
         assert_eq!(detail.phase, MAX_PHASE);
-        assert_eq!(evaluate(&board), 0);
+        assert_eq!(detail.scale, SCALE_NORMAL);
+        assert_eq!(detail.mop_up, 0);
+        assert_eq!(detail.value, 0);
+        assert_eq!(evaluate(&Board::startpos()), 0);
     }
 
     #[test]
@@ -230,14 +377,34 @@ mod tests {
         let fens = crate::perft::REFERENCE_POSITIONS
             .iter()
             .map(|position| position.fen)
-            .chain([
-                "4k3/8/8/3q4/4P3/8/8/4K3 w - - 0 1",
-                "8/5k2/8/3K4/8/8/2P5/8 b - - 3 60",
-                "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/3P1N2/PPP2PPP/RNBQK2R w KQkq - 1 5",
-            ]);
+            .chain(POSITIONS);
         for fen in fens {
             let mirrored = mirror_fen(fen);
             assert_eq!(eval_fen(fen), eval_fen(&mirrored), "{fen} / {mirrored}");
+        }
+    }
+
+    #[test]
+    fn every_term_is_color_symmetric() {
+        // Terme par terme : la position symétrique donne des valeurs opposées.
+        let fens = crate::perft::REFERENCE_POSITIONS
+            .iter()
+            .map(|position| position.fen)
+            .chain(POSITIONS);
+        for fen in fens {
+            let detail = evaluate_detailed(&board(fen));
+            let mirror = evaluate_detailed(&board(&mirror_fen(fen)));
+            assert_eq!(detail.material, -mirror.material, "{fen}");
+            assert_eq!(detail.psqt, -mirror.psqt, "{fen}");
+            assert_eq!(detail.pawn_structure, -mirror.pawn_structure, "{fen}");
+            assert_eq!(detail.passed_pawns, -mirror.passed_pawns, "{fen}");
+            assert_eq!(detail.mobility, -mirror.mobility, "{fen}");
+            assert_eq!(detail.pieces, -mirror.pieces, "{fen}");
+            assert_eq!(detail.king_safety, -mirror.king_safety, "{fen}");
+            assert_eq!(detail.phase, mirror.phase, "{fen}");
+            assert_eq!(detail.scale, mirror.scale, "{fen}");
+            assert_eq!(detail.mop_up, -mirror.mop_up, "{fen}");
+            assert_eq!(detail.value, -mirror.value, "{fen}");
         }
     }
 
@@ -263,17 +430,14 @@ mod tests {
     fn game_phase_follows_material() {
         assert_eq!(game_phase(&Board::startpos()), MAX_PHASE);
         assert_eq!(
-            game_phase(&Board::from_fen("4k3/pppppppp/8/8/8/8/PPPPPPPP/4K3 w - - 0 1").unwrap()),
+            game_phase(&board("4k3/pppppppp/8/8/8/8/PPPPPPPP/4K3 w - - 0 1")),
             0
         );
         // Une tour (2) et un cavalier (1) de chaque côté : phase 6.
-        assert_eq!(
-            game_phase(&Board::from_fen("r3k1n1/8/8/8/8/8/8/R3K1N1 w - - 0 1").unwrap()),
-            6
-        );
+        assert_eq!(game_phase(&board("r3k1n1/8/8/8/8/8/8/R3K1N1 w - - 0 1")), 6);
         // Sept dames blanches (phase 28) : la phase reste plafonnée.
         assert_eq!(
-            game_phase(&Board::from_fen("k7/8/8/8/7Q/2Q3Q1/5Q2/1QQQK3 w - - 0 1").unwrap()),
+            game_phase(&board("k7/8/8/8/7Q/2Q3Q1/5Q2/1QQQK3 w - - 0 1")),
             MAX_PHASE
         );
     }
@@ -288,6 +452,25 @@ mod tests {
         let central = "4k3/pp6/8/8/4K3/8/PP6/8 w - - 0 40";
         let corner = "4k3/pp6/8/8/8/8/PP6/7K w - - 0 40";
         assert!(eval_fen(central) > eval_fen(corner) + 50);
+    }
+
+    #[test]
+    fn helpers() {
+        assert_eq!(
+            forward_ranks(Color::White, 0),
+            !crate::bitboard::RANK_1,
+            "devant la 1re rangée"
+        );
+        assert_eq!(forward_ranks(Color::White, 6), crate::bitboard::RANK_8);
+        assert_eq!(forward_ranks(Color::White, 7), 0);
+        assert_eq!(forward_ranks(Color::Black, 1), crate::bitboard::RANK_1);
+        assert_eq!(forward_ranks(Color::Black, 7), !crate::bitboard::RANK_8);
+        assert_eq!(forward_ranks(Color::Black, 0), 0);
+        assert_eq!(relative_rank(Color::White, Square::E2), 1);
+        assert_eq!(relative_rank(Color::Black, Square::E7), 1);
+        assert_eq!(distance(Square::A1, Square::H8), 7);
+        assert_eq!(distance(Square::E4, Square::F6), 2);
+        assert_eq!(distance(Square::C3, Square::C3), 0);
     }
 
     #[test]

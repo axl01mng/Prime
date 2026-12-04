@@ -14,7 +14,11 @@ elle visite environ dix fois moins de nœuds et ne s'arrête plus au milieu d'un
 échange. La v0.5 rend la recherche sélective : coups killers, historique,
 réductions des coups tardifs et coup nul. Dans le même temps, elle va de 5 à 9
 demi-coups plus loin, et elle a battu la v0.4 avec 83,5 % des points sur 200
-parties rapides.
+parties rapides. La v0.6 affine l'évaluation : structure de pions, pions
+passés, mobilité des pièces, sécurité du roi et connaissance des finales.
+Chaque position lui coûte plus cher à évaluer et elle voit un peu moins loin,
+mais elle juge mieux ce qu'elle voit : elle a battu la v0.5 avec 72 % des
+points sur 200 parties rapides.
 
 ## Fonctionnalités
 
@@ -101,6 +105,27 @@ parties rapides.
   son tour il garde l'avantage (recherche réduite), la position est coupée
   sans examiner ses coups. Jamais en échec ni en finale de pions (zugzwang).
 
+### Évaluation raffinée (v0.6)
+
+- **Structure de pions** : pions doublés, isolés et arriérés pénalisés.
+- **Pions passés** : bonus qui croît avec la rangée du pion ; en finale, il
+  augmente encore quand le roi adverse est loin de la case devant le pion et
+  que son propre roi en est proche.
+- **Mobilité** : cavaliers, fous, tours et dames sont récompensés selon le
+  nombre de cases qu'ils atteignent, sans compter celles qu'occupe leur camp
+  ni celles que contrôle un pion adverse.
+- **Pièces** : paire de fous, tours sur colonne ouverte ou demi-ouverte.
+- **Sécurité du roi** (milieu de partie) : bouclier de pions devant le roi,
+  et attaques des pièces adverses sur les cases qui l'entourent ; le malus
+  croît comme le carré de l'attaque, dès que deux pièces y participent.
+- **Finales** : une pièce mineure seule, ou deux cavaliers contre un roi seul,
+  ne peuvent pas gagner (évaluation nulle) ; l'évaluation est réduite dans les
+  finales sans pion où l'avance est trop faible (tour contre fou…) et avec des
+  fous de couleurs opposées. Contre un roi seul, elle guide le mat : roi
+  adverse repoussé vers le bord, ou vers un coin de la couleur du fou avec fou
+  et cavalier, et rois rapprochés.
+- `prime eval` détaille chaque terme, en milieu de partie et en finale.
+
 ## Compiler
 
 Prérequis : Rust stable, installé avec [rustup](https://rustup.rs). Prime est
@@ -139,18 +164,18 @@ uci
 isready
 position startpos moves e2e4 e7e5
 go depth 5
-id name Prime 0.5.0
+id name Prime 0.6.0
 id author Axel Besombes
 option name Hash type spin default 16 min 1 max 4096
 option name Clear Hash type button
 option name Move Overhead type spin default 30 min 0 max 5000
 uciok
 readyok
-info depth 1 seldepth 3 score cp 50 nodes 36 nps 1706161 hashfull 0 time 0 pv b1c3
-info depth 2 seldepth 6 score cp 0 nodes 164 nps 1272304 hashfull 0 time 0 pv b1c3 b8c6
-info depth 3 seldepth 5 score cp 50 nodes 659 nps 1839754 hashfull 0 time 0 pv b1c3 b8c6 g1f3
-info depth 4 seldepth 14 score cp 0 nodes 4235 nps 3385291 hashfull 3 time 1 pv b1c3 b8c6 g1f3 g8f6
-info depth 5 seldepth 13 score cp 40 nodes 7937 nps 3888780 hashfull 3 time 2 pv b1c3 b8c6 g1f3 g8f6 d2d4
+info depth 1 seldepth 3 score cp 64 nodes 36 nps 1353383 hashfull 0 time 0 pv b1c3
+info depth 2 seldepth 6 score cp 0 nodes 164 nps 1326860 hashfull 0 time 0 pv b1c3 b8c6
+info depth 3 seldepth 9 score cp 53 nodes 698 nps 1839262 hashfull 0 time 0 pv b1c3 b8c6 g1f3
+info depth 4 seldepth 10 score cp 0 nodes 4393 nps 3049000 hashfull 2 time 1 pv b1c3 b8c6 g1f3 g8f6
+info depth 5 seldepth 11 score cp 54 nodes 7742 nps 3233783 hashfull 2 time 2 pv b1c3 b8c6 g1f3 g8f6 d2d4
 bestmove b1c3
 ```
 
@@ -224,17 +249,21 @@ Exemple réel, 60 s plus 1 s par coup, depuis la position initiale :
 
 ```text
 $ printf 'position startpos\ngo wtime 60000 btime 60000 winc 1000 binc 1000\n' | prime
-info depth 1 seldepth 1 score cp 50 nodes 22 nps 1195652 hashfull 0 time 0 pv b1c3
+info depth 1 seldepth 1 score cp 64 nodes 22 nps 1151832 hashfull 0 time 0 pv b1c3
 ...
-info depth 15 seldepth 31 score cp 20 nodes 5483167 nps 5279442 hashfull 408 time 1038 pv e2e4 e7e5 g1f3 g8f6 f3e5 d8e7 d2d4 d7d6 e5d3 f6e4 c1e3 b8c6 d4d5 c6e5 b1d2
-info depth 16 seldepth 34 score cp 7 nodes 13798935 nps 5245389 hashfull 710 time 2630 pv g1f3 g8f6 d2d4 d7d5 e2e3 e7e6 b1c3 b8c6 f1d3 f8d6 e1g1 e6e5 d4e5 c6e5 f3e5 d6e5
-bestmove g1f3
+info depth 14 seldepth 33 score cp 9 nodes 4728685 nps 3455607 hashfull 383 time 1368 pv e2e4 e7e5 g1f3 g8f6 d2d4 f6e4 f1d3 d7d5 d4e5 b8c6 e1g1 c8f5 b1d2 f8c5 d2e4 d5e4
+info depth 15 seldepth 33 score cp 23 nodes 7456387 nps 3417134 hashfull 518 time 2182 pv e2e4 e7e5 g1f3 g8f6 f3e5 d8e7 d2d4 d7d6 e5f3 f6e4 f1e2 c8f5 d4d5 b8d7 e1g1
+bestmove e2e4
 ```
 
-Temps visé : 59,97 s / 30 + 0,75 s ≈ 2,75 s. La profondeur 16 a commencé à
-1,04 s (avant la borne de 1,37 s) et s'est terminée à 2,63 s ; la moitié du
-temps visé étant passée, le moteur a joué. Avec la même cadence, la v0.4
-atteignait la profondeur 9 en 1,46 s, et la v0.3 la profondeur 8 en 2,46 s.
+Temps visé : 59,97 s / 30 + 0,75 s ≈ 2,75 s, dont la moitié fait 1,37 s. La
+profondeur 14 s'est terminée à 1,368 s, juste avant cette borne : la
+profondeur 15 a donc commencé, et s'est terminée à 2,18 s ; la moitié du temps
+visé étant passée, le moteur a joué. Avec la même cadence, la v0.5 atteignait
+la profondeur 16 en 2,63 s, la v0.4 la profondeur 9 en 1,46 s, et la v0.3 la
+profondeur 8 en 2,46 s. La v0.6 calcule moins vite que la v0.5 (son
+évaluation est plus coûteuse), mais elle joue mieux : voir les parties plus
+bas.
 
 ### Chercher un coup
 
@@ -252,9 +281,9 @@ centipions ou `mate` suivi du nombre de coups), puis le meilleur coup.
 $ prime search 3 "k7/8/2K5/8/8/8/8/7R w - - 0 1"
 (diagramme de la position, FEN et hash)
 
-info depth 1 seldepth 2 score cp 576 nodes 26 nps 1688311 hashfull 0 time 0 pv c6d5
-info depth 2 seldepth 2 score cp 557 nodes 72 nps 1417322 hashfull 0 time 0 pv c6d5 a8b8
-info depth 3 seldepth 4 score mate 2 nodes 424 nps 1964782 hashfull 0 time 0 pv c6b6 a8b8 h1h8
+info depth 1 seldepth 2 score cp 705 nodes 26 nps 1585365 hashfull 0 time 0 pv c6d5
+info depth 2 seldepth 2 score cp 676 nodes 72 nps 1515789 hashfull 0 time 0 pv c6d5 a8b7
+info depth 3 seldepth 4 score mate 2 nodes 430 nps 1917075 hashfull 0 time 0 pv c6b6 a8b8 h1h8
 bestmove c6b6
 ```
 
@@ -290,10 +319,11 @@ bestmove b1c3
 Grâce aux prises qui prolongent les feuilles, certaines suites examinées
 atteignent 16 demi-coups (`seldepth`), et le score reste modeste à toutes les
 profondeurs. La profondeur 5 demande aussi près de trois fois moins de nœuds
-qu'en v0.3 (53 428 contre 146 742). En v0.5, la même recherche donne le même
-score et la même variante avec 7 937 nœuds seulement. Ce n'est pas encore un
-joueur fort : l'évaluation ne connaît que le matériel et les tables de
-position.
+qu'en v0.3 (53 428 contre 146 742). En v0.5, la même recherche donnait le
+même score et la même variante avec 7 937 nœuds seulement. En v0.6, la
+variante reste la même (7 742 nœuds), mais le score passe à +54 : l'évaluation
+tient compte désormais de la mobilité des pièces, de la structure de pions et
+de la sécurité des rois.
 
 ### Évaluer une position
 
@@ -305,16 +335,55 @@ prime eval [<fen> | startpos] [moves <coup>...]
 $ prime eval startpos moves e2e4 d7d5 e4d5
 (diagramme de la position, FEN et hash)
 
-Material:              +100
-Piece-square tables:   +25 middlegame, +25 endgame
+White - black          middlegame  endgame
+Material                     +100     +100
+Piece-square tables           +25      +25
+Pawn structure                -10      -20
+Passed pawns                   +0       +0
+Mobility                      +10      +11
+Pieces                         +0       +0
+King safety                    +0       +0
+Total                        +125     +116
+
 Game phase:            24/24 (24 = middlegame, 0 = endgame)
+Endgame scale:         64/64
+Mop-up:                +0
 Evaluation (white):    +125 cp
 Evaluation (to move):  -125 cp
 ```
 
-La phase de jeu vaut 24 quand toutes les pièces sont présentes et 0 quand il
-ne reste que les rois et les pions. La recherche utilise l'évaluation du point
-de vue du camp au trait (ici les noirs).
+Chaque ligne donne la valeur du terme pour les blancs moins celle pour les
+noirs, au milieu de partie puis en finale. Ici, les blancs ont un pion de plus,
+mais doublé sur la colonne d (pénalité plus lourde en finale), et leurs pièces
+ont un peu plus de cases. Le total est interpolé entre ses deux colonnes selon
+la phase de jeu, qui vaut 24 quand toutes les pièces sont présentes et 0 quand
+il ne reste que les rois et les pions. Il est ensuite multiplié par le facteur
+d'échelle de la finale (sur 64), puis le mop-up s'y ajoute. La recherche
+utilise l'évaluation du point de vue du camp au trait (ici les noirs).
+
+Dans une finale de fous de couleurs opposées, un pion de plus suffit rarement
+à gagner : l'évaluation interpolée, +138, est divisée par deux.
+
+```text
+$ prime eval "4k3/5p2/8/3b4/8/2B5/5PP1/6K1 w - - 0 40"
+(diagramme de la position, FEN et hash)
+
+White - black          middlegame  endgame
+Material                     +100     +100
+Piece-square tables           +40      +10
+Pawn structure                +10      +15
+Passed pawns                   +0       +0
+Mobility                      +10      +10
+Pieces                         +0       +0
+King safety                   +22       +0
+Total                        +182     +135
+
+Game phase:            2/24 (24 = middlegame, 0 = endgame)
+Endgame scale:         32/64
+Mop-up:                +0
+Evaluation (white):    +69 cp
+Evaluation (to move):  +69 cp
+```
 
 ### perft et divide
 
@@ -388,38 +457,102 @@ change.
 
 Résultats sur la machine de développement (un seul thread). Les temps varient
 d'une exécution à l'autre : avec un code perft identique, la mesure de la v0.1
-donnait 238 Mnps au total, celle de la v0.3 341 Mnps.
+donnait 238 Mnps au total, celle de la v0.3 341 Mnps, celle de la v0.5
+356 Mnps.
 
 | perft              | profondeur |      nœuds | temps (s) |     vitesse |
 |--------------------|-----------:|-----------:|----------:|------------:|
-| startpos           |          6 | 119060324  |     0,323 | 368,0 Mnps  |
-| kiwipete           |          5 | 193690690  |     0,424 | 456,3 Mnps  |
-| position3          |          7 | 178633661  |     0,801 | 223,1 Mnps  |
-| position4          |          5 | 15833292   |     0,041 | 383,2 Mnps  |
-| position4-mirrored |          5 | 15833292   |     0,040 | 395,1 Mnps  |
-| position5          |          5 | 89941194   |     0,213 | 423,1 Mnps  |
-| position6          |          5 | 164075551  |     0,341 | 481,5 Mnps  |
-| **total**          |            | 777068004  |     2,183 | **355,9 Mnps** |
+| startpos           |          6 | 119060324  |     0,338 | 351,9 Mnps  |
+| kiwipete           |          5 | 193690690  |     0,449 | 431,4 Mnps  |
+| position3          |          7 | 178633661  |     0,896 | 199,3 Mnps  |
+| position4          |          5 | 15833292   |     0,044 | 360,5 Mnps  |
+| position4-mirrored |          5 | 15833292   |     0,042 | 375,1 Mnps  |
+| position5          |          5 | 89941194   |     0,222 | 404,6 Mnps  |
+| position6          |          5 | 164075551  |     0,355 | 462,2 Mnps  |
+| **total**          |            | 777068004  |     2,347 | **331,1 Mnps** |
 
 | recherche          | profondeur |     nœuds | temps (s) |    vitesse | coup  | score    |
 |--------------------|-----------:|----------:|----------:|-----------:|-------|----------|
-| startpos           |         12 | 1342379   |     0,252 |  5,3 Mnps  | e2e4  | cp 5     |
-| kiwipete           |         10 | 2053282   |     0,403 |  5,1 Mnps  | e2a6  | cp -50   |
-| position3          |         18 | 1470493   |     0,244 |  6,0 Mnps  | b4f4  | cp 65    |
-| position4          |         11 | 1452231   |     0,266 |  5,5 Mnps  | c4c5  | cp -530  |
-| position4-mirrored |         11 | 1424555   |     0,262 |  5,4 Mnps  | c5c4  | cp -530  |
-| position5          |         13 | 1602363   |     0,299 |  5,4 Mnps  | d7c8q | cp 511   |
-| position6          |         12 | 2158105   |     0,380 |  5,7 Mnps  | c3d5  | cp 23    |
-| **total**          |            | 11503408  |     2,106 | **5,5 Mnps** |     |          |
+| startpos           |         12 | 1384360   |     0,403 |  3,4 Mnps  | g1f3  | cp 12    |
+| kiwipete           |         10 | 1578479   |     0,499 |  3,2 Mnps  | e2a6  | cp -10   |
+| position3          |         18 | 1365437   |     0,299 |  4,6 Mnps  | b4f4  | cp 87    |
+| position4          |         11 | 833294    |     0,246 |  3,4 Mnps  | c4c5  | cp -435  |
+| position4-mirrored |         11 | 838929    |     0,247 |  3,4 Mnps  | c5c4  | cp -435  |
+| position5          |         13 | 1372712   |     0,377 |  3,6 Mnps  | d7c8q | cp 516   |
+| position6          |         12 | 2451930   |     0,696 |  3,5 Mnps  | c3d5  | cp 63    |
+| **total**          |            | 9825141   |     2,768 | **3,6 Mnps** |     |          |
 
 Les profondeurs du benchmark de recherche sont relevées à chaque version qui
 accélère la recherche (en v0.5, de 3 à 6 demi-coups selon la position), pour
-qu'il dure toujours environ deux secondes. Les positions 4 et 4 symétrique
-donnent le même score, comme attendu ; leurs nombres de nœuds diffèrent parce
-que les coups de même valeur y sont essayés dans un autre ordre.
+qu'il dure toujours environ deux secondes. La v0.6 les garde : elle ne cherche
+pas plus vite, et les mêmes profondeurs la comparent directement à la v0.5.
+Les positions 4 et 4 symétrique donnent le même score, comme attendu ; leurs
+nombres de nœuds diffèrent parce que les coups de même valeur y sont essayés
+dans un autre ordre.
 
-**v0.4 contre v0.5, à profondeurs égales** (celles du benchmark de la v0.4,
-chaque position cherchée avec `prime search`) :
+**v0.5 contre v0.6, à profondeurs égales** (celles du benchmark) :
+
+| position           | profondeur | nœuds v0.5 | nœuds v0.6 | coup v0.5 | coup v0.6 | score v0.5 | score v0.6 |
+|--------------------|-----------:|-----------:|-----------:|-----------|-----------|-----------:|-----------:|
+| startpos           |         12 |  1 342 379 |  1 384 360 | e2e4      | g1f3      |       cp 5 |      cp 12 |
+| kiwipete           |         10 |  2 053 282 |  1 578 479 | e2a6      | e2a6      |     cp -50 |     cp -10 |
+| position3          |         18 |  1 470 493 |  1 365 437 | b4f4      | b4f4      |      cp 65 |      cp 87 |
+| position4          |         11 |  1 452 231 |    833 294 | c4c5      | c4c5      |    cp -530 |    cp -435 |
+| position4-mirrored |         11 |  1 424 555 |    838 929 | c5c4      | c5c4      |    cp -530 |    cp -435 |
+| position5          |         13 |  1 602 363 |  1 372 712 | d7c8q     | d7c8q     |     cp 511 |     cp 516 |
+| position6          |         12 |  2 158 105 |  2 451 930 | c3d5      | c3d5      |      cp 23 |      cp 63 |
+| **total**          |            | 11 503 408 |  9 825 141 |           |           |            |            |
+
+À profondeurs égales, la v0.6 visite 15 % de nœuds en moins : l'arbre change
+avec l'évaluation. Mais chaque nœud coûte environ 40 % plus cher (de 3,5 à
+3,8 Mnps selon les mesures, contre 4,9 à 5,3 pour la v0.5 mesurée le même
+jour), si bien que le benchmark dure environ 2,7 s au lieu de 2,2 à 2,3. Six
+coups sur sept sont les mêmes ; les scores, eux, ne se comparent pas d'une
+évaluation à l'autre.
+
+Profondeur entièrement cherchée en 2 s par position (`go movetime 2030`, soit
+2 s de recherche avec la marge par défaut) :
+
+| position           | v0.4 | v0.5 | v0.6 |
+|--------------------|-----:|-----:|-----:|
+| startpos           |    9 |   15 |   14 |
+| kiwipete           |    8 |   13 |   11 |
+| position3          |   13 |   22 |   22 |
+| position4          |   10 |   15 |   14 |
+| position4-mirrored |    9 |   15 |   14 |
+| position5          |    8 |   17 |   15 |
+| position6          |    8 |   14 |   13 |
+
+Dans le même temps, la v0.6 va jusqu'à deux demi-coups moins loin que la
+v0.5 : elle voit moins loin, mais juge mieux ce qu'elle voit. Seules des
+parties disent si l'échange est gagnant.
+
+**Parties v0.6 contre v0.5.** 200 parties à 100 ms par coup (70 ms de
+recherche avec la marge par défaut), depuis 100 ouvertures tirées au hasard
+(8 demi-coups aléatoires, évaluation de la v0.5 comprise entre −60 et +60),
+chacune jouée deux fois en inversant les couleurs : **+131 =26 −43** pour la
+v0.6, soit 72 % des points, environ **+164 Elo** (intervalle de confiance à
+95 % : de +118 à +217). 174 parties se sont terminées par un mat, 16 par une
+répétition, 7 faute de matériel et 3 par la règle des 50 coups. Ce sont les
+mêmes ouvertures que pour le match de la v0.5 contre la v0.4 (détails plus
+bas). Les parties ont été arbitrées par un petit programme de développement,
+hors du dépôt ; les tournois automatisés avec cutechess-cli restent prévus en
+v1.0.
+
+**Fou et cavalier.** Pour mater avec roi, fou et cavalier contre roi seul, il
+faut pousser le roi adverse dans un coin de la couleur du fou, bien au-delà de
+ce que voit la recherche. Trois essais, le moteur jouant les deux camps à
+100 ms par coup, depuis les positions `8/8/8/4k3/8/8/8/2N1KB2 w - - 0 1`,
+`8/8/8/3k4/8/8/8/1NB1K3 w - - 0 1` et `4k3/8/8/8/8/8/8/4KBN1 b - - 0 1` : la
+v0.6 a maté les trois fois, en 31, 30 et 27 coups ; la v0.5 une seule fois (en
+31 coups), les deux autres parties finissant nulles par la règle des 50
+coups.
+
+<details>
+<summary>v0.4 contre v0.5, à profondeurs égales et en parties (mesures de la v0.5)</summary>
+
+**À profondeurs égales** (celles du benchmark de la v0.4, chaque position
+cherchée avec `prime search`) :
 
 | position           | profondeur | nœuds v0.4 | nœuds v0.5 | rapport | score v0.4 | score v0.5 |
 |--------------------|-----------:|-----------:|-----------:|--------:|-----------:|-----------:|
@@ -443,32 +576,17 @@ seules environ 90 %, et les deux ensemble 91 %. Chaque nœud coûte un peu plus
 cher (5,5 Mnps contre 6,3), sans doute à cause de l'évaluation statique que
 demande le coup nul et du tri des coups tranquilles par l'historique.
 
-Profondeur entièrement cherchée en 2 s par position (`go movetime 2030`, soit
-2 s de recherche avec la marge par défaut) :
-
-| position           | v0.4 | v0.5 |
-|--------------------|-----:|-----:|
-| startpos           |    9 |   15 |
-| kiwipete           |    8 |   13 |
-| position3          |   13 |   22 |
-| position4          |   10 |   15 |
-| position4-mirrored |    9 |   15 |
-| position5          |    8 |   17 |
-| position6          |    8 |   14 |
-
 Une profondeur de la v0.5 ne vaut pas une profondeur de la v0.4 (les coups
 tardifs y sont moins approfondis) : seules des parties disent si le pari est
 gagnant.
 
-**Parties v0.5 contre v0.4.** 200 parties à 100 ms par coup (70 ms de
-recherche avec la marge par défaut), depuis 100 ouvertures tirées au hasard
-(8 demi-coups aléatoires, évaluation comprise entre −60 et +60), chacune jouée
-deux fois en inversant les couleurs : **+151 =32 −17** pour la v0.5, soit
-83,5 % des points, environ **+280 Elo** (intervalle de confiance à 95 % : de
-+232 à +343). 168 parties se sont terminées par un mat, 24 par une répétition
-et 8 faute de matériel. Elles ont été arbitrées par un petit programme de
-développement, hors du dépôt ; les tournois automatisés avec cutechess-cli
-restent prévus en v1.0.
+**Parties v0.5 contre v0.4.** 200 parties à 100 ms par coup, depuis les mêmes
+ouvertures que le match de la v0.6 contre la v0.5 : **+151 =32 −17** pour la
+v0.5, soit 83,5 % des points, environ **+280 Elo** (intervalle de confiance à
+95 % : de +232 à +343). 168 parties se sont terminées par un mat, 24 par une
+répétition et 8 faute de matériel.
+
+</details>
 
 <details>
 <summary>v0.3 contre v0.4, à profondeurs égales (mesures de la v0.4)</summary>
@@ -517,10 +635,22 @@ assertions de debug actives. Ils prennent quelques secondes et couvrent :
 - cas particuliers de génération (clouages, double échec, prise en passant
   découvrant le roi sur sa rangée, roque à travers une case attaquée, mat,
   pat, promotions), lecture FEN (formes invalides rejetées) et UCI ;
-- **évaluation** : position initiale à 0, symétrie exacte (une position et sa
-  symétrique couleurs inversées ont la même évaluation), changement de signe
-  avec le trait, phase de jeu, roi à l'abri en milieu de partie et centralisé
-  en finale, tables vérifiées contre les fautes de recopie ;
+- **évaluation** : position initiale à 0, symétrie exacte terme par terme
+  (sur 19 positions, une position et sa symétrique couleurs inversées ont des
+  termes opposés), changement de signe avec le trait, phase de jeu, roi à
+  l'abri en milieu de partie et centralisé en finale, tables vérifiées contre
+  les fautes de recopie ;
+- **termes de l'évaluation**, sur des positions où leur valeur est connue :
+  pions doublés, isolés, arriérés et passés (seul le pion de tête de pions
+  doublés compte, distance des rois en finale) ; mobilité (cases occupées par
+  son camp ou contrôlées par un pion adverse exclues, pièces glissantes
+  bloquées) ; paire de fous (pas avec deux fous de même couleur), tours sur
+  colonne ouverte ou demi-ouverte ; bouclier de pions, attaque sur le roi (deux
+  pièces au moins, bonus plafonné) ; finales nulles (pièce mineure seule, deux
+  cavaliers, fou contre pion), finales difficiles et fous de couleurs opposées
+  réduits, finales gagnantes intactes ; mop-up (roi seul poussé vers le bord,
+  vers le bon coin avec fou et cavalier, seulement avec de quoi mater) ; outils
+  (attaques d'un ensemble de pions, couleurs des cases, distances) ;
 - **recherche** : sans table de transposition ni élagage sélectif,
   l'alpha-bêta avec fenêtres nulles, tri des coups et quiescence donne
   exactement le score d'un minimax sans élagage suivi d'une quiescence
@@ -657,9 +787,9 @@ src/
 ├── lib.rs            déclaration des modules, nom, version et auteur du moteur
 ├── main.rs           exécutable : mode UCI, search, eval, perft, perft-suite, bench
 ├── types.rs          Color, PieceType, Piece, Square, CastlingRights, description des roques
-├── bitboard.rs       Bitboard (u64), constantes de colonnes et rangées, itération sur les cases
+├── bitboard.rs       Bitboard (u64), constantes de colonnes, rangées et couleurs de cases, itération sur les cases
 ├── attacks/
-│   ├── mod.rs        attaques des pièces sautantes, tables between/line
+│   ├── mod.rs        attaques des pièces sautantes et d'un ensemble de pions, tables between/line
 │   └── magic.rs      magic bitboards des fous et des tours
 ├── zobrist.rs        clés de hachage Zobrist, générées à la compilation
 ├── board/
@@ -670,8 +800,12 @@ src/
 ├── movegen.rs        génération des coups légaux
 ├── perft.rs          perft, divide, positions de référence
 ├── eval/
-│   ├── mod.rs        évaluation : matériel, phase de jeu, interpolation
-│   └── psqt.rs       tables de position, construites à la compilation
+│   ├── mod.rs        évaluation terme par terme : matériel, phase de jeu, interpolation, facteur d'échelle
+│   ├── psqt.rs       tables de position, construites à la compilation
+│   ├── pawns.rs      pions doublés, isolés, arriérés ; pions passés
+│   ├── pieces.rs     mobilité, paire de fous, tours sur colonne ouverte, recensement des attaques sur le roi
+│   ├── king.rs       sécurité du roi : bouclier de pions, attaques sur sa zone
+│   └── endgame.rs    finales : nulles et finales difficiles (facteur d'échelle), mat d'un roi seul (mop-up)
 ├── search/
 │   ├── mod.rs        approfondissement itératif, alpha-bêta à fenêtre nulle, coup nul, réductions, quiescence, limites et arrêt
 │   ├── tt.rs         table de transposition
@@ -704,8 +838,36 @@ Quelques choix techniques :
   une valeur de finale, mélangées selon la phase de jeu (cavalier et fou 1,
   tour 2, dame 4 ; 24 au départ). Le roi passe ainsi progressivement de sa
   table de milieu de partie à sa table de finale, sans le saut brutal d'un
-  critère « finale ou pas ». Les tables de position sont calculées à la
-  compilation pour chaque couleur.
+  critère « finale ou pas » ; de même, la sécurité du roi s'efface à mesure
+  que les pièces disparaissent, et les pions passés prennent de la valeur. Les
+  tables de position sont calculées à la compilation pour chaque couleur.
+- **Évaluation terme par terme.** Chaque terme est calculé pour chaque camp,
+  de son propre point de vue (rangées comptées depuis son camp), puis on fait
+  la différence : la symétrie est exacte par construction, et les tests la
+  vérifient terme par terme. `prime eval` affiche le détail que calcule la
+  recherche elle-même : il n'y a qu'une fonction d'évaluation.
+- **Mobilité et attaques en un seul parcours.** Les attaques de chaque
+  cavalier, fou, tour et dame servent à la fois à compter sa mobilité et à
+  recenser les cases qu'il attaque autour du roi adverse. Le bonus d'attaque
+  est le carré du total pondéré (2 par case pour un cavalier ou un fou, 3 pour
+  une tour, 5 pour une dame), divisé par 4 et plafonné à 400 : une attaque à
+  plusieurs pièces pèse bien plus que la somme des mêmes pièces isolées.
+- **Facteur d'échelle.** Plutôt que de corriger chaque terme, une finale nulle
+  ou difficile multiplie l'évaluation entière par un facteur sur 64, calculé
+  pour le camp qui mène : 0 sans pion avec une pièce mineure seule (ou deux
+  cavaliers contre un roi seul), 16 sans pion avec une avance d'au plus un
+  fou, 32 avec des fous de couleurs opposées et aucune autre pièce. La
+  division tronque vers zéro, ce qui garde la symétrie.
+- **Mop-up.** Contre un roi seul, le camp qui a de quoi mater (dame, tour,
+  deux fous, ou fou et cavalier) reçoit 10 par pas qui sépare le roi adverse
+  du centre, et 4 par pas de rapprochement des deux rois. Avec fou et cavalier
+  seuls, s'y ajoutent 20 par pas de rapprochement du roi adverse vers le coin
+  de la couleur du fou : il est chassé du mauvais coin vers le bon.
+- **Coût de l'évaluation.** Mesuré en retirant un module à la fois, sur le
+  benchmark de recherche : les pièces (mobilité, attaques sur le roi, paire de
+  fous, tours) prennent environ 13 % du temps, la structure de pions et les
+  pions passés environ 7 %, le bouclier du roi presque rien. Une table de
+  hachage des pions n'économiserait qu'une partie de ces 7 % : elle attendra.
 - **Scores de mat relatifs à la racine.** Un mat en n demi-coups vaut
   `31000 - n` : le moteur préfère le mat le plus rapide et, s'il est perdu,
   retarde le mat le plus possible. L'affichage UCI les convertit en coups
@@ -794,8 +956,10 @@ Quelques choix techniques :
   ramené à bêta. Le coup nul remet à zéro le compteur des 50 coups, pour que
   les répétitions ne remontent pas au-delà.
 - **Réglages non mesurés.** Les seuils et formules des élagages sont des
-  valeurs courantes, pas encore ajustées pour Prime : ce sera possible avec
-  les tournois automatisés de la v1.0.
+  valeurs courantes, et les valeurs des termes d'évaluation de la v0.6 ont été
+  choisies à la main : rien n'a encore été ajusté pour Prime, seul l'effet
+  d'ensemble est mesuré, en parties contre la version précédente. Un réglage
+  fin sera possible avec les tournois automatisés de la v1.0.
 - **Prête pour la suite.** Les coups tiennent sur 16 bits (entrées de table
   compactes) et le moteur de recherche (`Searcher`) conserve sa table d'une
   recherche à l'autre.
@@ -808,6 +972,6 @@ Quelques choix techniques :
 | v0.2 | évaluation (matériel et tables de position), négamax avec élagage alpha-bêta |
 | v0.3 | protocole UCI complet (`uci`, `isready`, `position`, `go`, `stop`, `quit`), gestion du temps |
 | v0.4 | approfondissement itératif, tri des coups (MVV-LVA), table de transposition, recherche de quiescence |
-| **v0.5** | coups killers, historique, réductions des coups tardifs, coup nul (**cette version**) |
-| v0.6 | évaluation raffinée |
+| v0.5 | coups killers, historique, réductions des coups tardifs, coup nul |
+| **v0.6** | évaluation raffinée : structure de pions, pions passés, mobilité, sécurité du roi, finales (**cette version**) |
 | v1.0 | réseau NNUE, multithread, tournois automatisés avec cutechess-cli |

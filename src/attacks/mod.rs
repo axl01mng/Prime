@@ -9,7 +9,7 @@
 
 mod magic;
 
-use crate::bitboard::Bitboard;
+use crate::bitboard::{Bitboard, FILE_A, FILE_H};
 use crate::types::{Color, Square};
 
 /// Sauts du cavalier, en (colonnes, rangées).
@@ -74,6 +74,21 @@ pub fn king_attacks(sq: Square) -> Bitboard {
 #[inline]
 pub fn pawn_attacks(color: Color, sq: Square) -> Bitboard {
     PAWN_ATTACKS[color.index()][sq.index()]
+}
+
+/// Cases attaquées par l'ensemble des pions `pawns` de couleur `color`,
+/// calculées d'un coup par décalage du bitboard.
+#[inline]
+pub fn pawn_attacks_bb(color: Color, pawns: Bitboard) -> Bitboard {
+    // Les pions de la colonne a ne prennent pas vers l'ouest, ceux de la
+    // colonne h pas vers l'est : sans ce masque, le décalage passerait d'un
+    // bord à l'autre de l'échiquier.
+    let west = pawns & !FILE_A;
+    let east = pawns & !FILE_H;
+    match color {
+        Color::White => (west << 7) | (east << 9),
+        Color::Black => (west >> 9) | (east >> 7),
+    }
 }
 
 /// Cases attaquées par un fou en `sq`, compte tenu des cases occupées :
@@ -255,6 +270,25 @@ mod tests {
             pawn_attacks(Color::Black, Square::E4),
             bb(&[Square::D3, Square::F3])
         );
+    }
+
+    #[test]
+    fn pawn_set_attacks_match_single_pawn_attacks() {
+        // Pions sur toutes les colonnes, bords compris, et sur plusieurs rangées.
+        let pawns = bb(&[
+            Square::A2,
+            Square::B5,
+            Square::D4,
+            Square::E4,
+            Square::G7,
+            Square::H3,
+        ]);
+        for color in Color::ALL {
+            let expected =
+                crate::bitboard::squares(pawns).fold(0, |acc, sq| acc | pawn_attacks(color, sq));
+            assert_eq!(pawn_attacks_bb(color, pawns), expected, "{color:?}");
+        }
+        assert_eq!(pawn_attacks_bb(Color::White, 0), 0);
     }
 
     #[test]

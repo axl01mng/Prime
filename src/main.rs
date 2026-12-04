@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use prime::board::Board;
-use prime::eval::{evaluate, evaluate_detailed, MAX_PHASE};
+use prime::eval::{evaluate, evaluate_detailed, Score, MAX_PHASE, SCALE_NORMAL};
 use prime::perft::{divide, perft, REFERENCE_POSITIONS};
 use prime::search::{Limits, Searcher, UciScore, MAX_DEPTH};
 use prime::{uci, ENGINE_NAME, ENGINE_VERSION};
@@ -110,15 +110,30 @@ fn cmd_eval(args: &[String]) -> ExitCode {
     println!("{board}\n");
 
     let detail = evaluate_detailed(&board);
-    println!("Material:              {:+}", detail.material);
+    let terms = [
+        ("Material", Score::new(detail.material, detail.material)),
+        ("Piece-square tables", detail.psqt),
+        ("Pawn structure", detail.pawn_structure),
+        ("Passed pawns", detail.passed_pawns),
+        ("Mobility", detail.mobility),
+        ("Pieces", detail.pieces),
+        ("King safety", detail.king_safety),
+        ("Total", detail.total()),
+    ];
     println!(
-        "Piece-square tables:   {:+} middlegame, {:+} endgame",
-        detail.positional.mg, detail.positional.eg
+        "{:<22}{:>11}{:>9}",
+        "White - black", "middlegame", "endgame"
     );
+    for (name, score) in terms {
+        println!("{name:<22}{:>+11}{:>+9}", score.mg, score.eg);
+    }
+    println!();
     println!(
         "Game phase:            {}/{MAX_PHASE} ({MAX_PHASE} = middlegame, 0 = endgame)",
         detail.phase
     );
+    println!("Endgame scale:         {}/{SCALE_NORMAL}", detail.scale);
+    println!("Mop-up:                {:+}", detail.mop_up);
     println!("Evaluation (white):    {:+} cp", detail.value);
     println!("Evaluation (to move):  {:+} cp", evaluate(&board));
     ExitCode::SUCCESS

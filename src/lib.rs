@@ -2,7 +2,7 @@
 //!
 //! Moteur d'échecs UCI écrit en Rust, sans dépendance externe.
 //!
-//! Organisation du code (v0.5) :
+//! Organisation du code (v0.6) :
 //!
 //! | module       | rôle                                                       |
 //! |--------------|------------------------------------------------------------|
@@ -14,7 +14,7 @@
 //! | [`moves`]    | encodage compact des coups, liste de coups                 |
 //! | [`movegen`]  | génération des coups légaux                                |
 //! | [`perft`]    | perft, « divide » et positions de référence                |
-//! | [`eval`]     | évaluation : matériel et tables de position                |
+//! | [`eval`]     | évaluation : matériel, tables de position, structure de pions et pions passés, mobilité, paire de fous et tours sur colonne ouverte, sécurité du roi, finales |
 //! | [`search`]   | approfondissement itératif, alpha-bêta à fenêtre nulle, coup nul, réduction des coups tardifs, quiescence ; table de transposition ([`search::tt`]) et ordre des coups, killers et historique ([`search::ordering`]) |
 //! | [`timeman`]  | gestion du temps : budget de chaque coup                   |
 //! | [`uci`]      | protocole UCI, recherche dans un fil d'exécution à part    |
