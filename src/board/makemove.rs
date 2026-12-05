@@ -1,7 +1,7 @@
 //! Jouer et annuler un coup.
 
 use super::{Board, Undo};
-use crate::attacks::pawn_attacks;
+use crate::attacks::{bishop_attacks, knight_attacks, pawn_attacks, rook_attacks};
 use crate::moves::Move;
 use crate::types::{CastlingMove, CastlingRights, Color, Piece, PieceType, Square, CASTLING_MOVES};
 use crate::zobrist;
@@ -204,6 +204,53 @@ impl Board {
         self.halfmove_clock = undo.halfmove_clock;
         self.hash = undo.hash;
     }
+
+    /// Vrai si le coup légal `mv` met le roi adverse en échec, sans le
+    /// jouer : échec direct de la pièce qui arrive (de la tour, pour un
+    /// roque), ou échec à la découverte d'une pièce à longue portée que le
+    /// coup démasque (prise en passant comprise).
+    pub fn gives_check(&self, mv: Move) -> bool {
+        let us = self.side_to_move;
+        let king = self.king_square(!us);
+        let from = mv.from();
+        let to = mv.to();
+        let moved = self
+            .piece_on(from)
+            .expect("une pièce sur la case de départ")
+            .kind;
+        // Cases occupées après le coup, et pièces du camp `us` restées en
+        // place.
+        let mut occupied = (self.occupied() ^ from.bb()) | to.bb();
+        let mut unmoved = self.colors(us) & !from.bb();
+        // La pièce qui arrive, et sa case.
+        let mut piece = mv.promotion().unwrap_or(moved);
+        let mut square = to;
+        if mv.is_en_passant() {
+            occupied ^= en_passant_victim(to, us).bb();
+        } else if mv.is_castle() {
+            let castling = castling_move(us, mv);
+            occupied = (occupied ^ castling.rook_from.bb()) | castling.rook_to.bb();
+            unmoved &= !castling.rook_from.bb();
+            piece = PieceType::Rook;
+            square = castling.rook_to;
+        }
+        let direct = match piece {
+            PieceType::Pawn => pawn_attacks(us, square),
+            PieceType::Knight => knight_attacks(square),
+            PieceType::Bishop => bishop_attacks(square, occupied),
+            PieceType::Rook => rook_attacks(square, occupied),
+            PieceType::Queen => bishop_attacks(square, occupied) | rook_attacks(square, occupied),
+            PieceType::King => 0,
+        };
+        if direct & king.bb() != 0 {
+            return true;
+        }
+        let queens = self.pieces(PieceType::Queen);
+        let diagonal = (self.pieces(PieceType::Bishop) | queens) & unmoved;
+        let straight = (self.pieces(PieceType::Rook) | queens) & unmoved;
+        bishop_attacks(king, occupied) & diagonal != 0
+            || rook_attacks(king, occupied) & straight != 0
+    }
 }
 
 /// Case du pion pris en passant quand le camp `us` arrive en `to`.
@@ -229,8 +276,8 @@ mod tests {
     use crate::types::{Color, Piece, PieceType, Square};
 
     /// Parcourt l'arbre des coups jusqu'à `depth` en vérifiant à chaque nœud
-    /// que le hash incrémental est juste et que `unmake_move` restaure
-    /// exactement la position.
+    /// que le hash incrémental est juste, que `gives_check` prévoit bien les
+    /// échecs et que `unmake_move` restaure exactement la position.
     fn check_tree(board: &mut Board, depth: u32) {
         assert_eq!(
             board.hash(),
@@ -243,7 +290,14 @@ mod tests {
         }
         for mv in board.legal_moves().iter().copied() {
             let before = board.clone();
+            let check = board.gives_check(mv);
             board.make_move(mv);
+            assert_eq!(
+                board.in_check(),
+                check,
+                "gives_check({mv}) faux : {}",
+                before.to_fen()
+            );
             check_tree(board, depth - 1);
             board.unmake_move(mv);
             assert_eq!(

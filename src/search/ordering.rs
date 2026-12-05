@@ -4,19 +4,24 @@
 //! essayé en premier. L'ordre retenu :
 //! 1. le coup de la table de transposition (le meilleur coup trouvé lors
 //!    d'une recherche précédente de la même position) ;
-//! 2. les prises et les promotions en dame, par MVV-LVA (« most valuable
-//!    victim, least valuable attacker ») : d'abord la victime la plus
-//!    précieuse, et à victime égale l'attaquant le moins précieux ;
+//! 2. les prises et les promotions en dame qui ne perdent pas de matériel
+//!    une fois les échanges joués (voir [`super::see`]), par MVV-LVA (« most
+//!    valuable victim, least valuable attacker ») : d'abord la victime la
+//!    plus précieuse, et à victime égale l'attaquant le moins précieux ;
 //! 3. les deux coups killers du demi-coup ([`Killers`]) : des coups
 //!    tranquilles qui ont provoqué une coupure dans une position voisine,
 //!    au même éloignement de la racine ;
-//! 4. les autres coups tranquilles, par note d'historique ([`History`]) :
-//!    les coups qui coupent souvent d'abord ;
-//! 5. les sous-promotions tranquilles, presque toujours inutiles.
+//! 4. les autres coups tranquilles, par note d'historique : les coups qui
+//!    coupent souvent d'abord ([`History`]), surtout s'ils coupent souvent
+//!    après les deux derniers coups de la ligne ([`ContinuationHistory`]) ;
+//! 5. les prises qui perdent du matériel, par MVV-LVA : la pièce prise est
+//!    défendue, et vaut moins que celle qui prend ;
+//! 6. les sous-promotions tranquilles, presque toujours inutiles.
 //!
 //! Les coups sont tirés un par un (tri par sélection paresseux) : après une
 //! coupure, les coups restants n'ont jamais besoin d'être triés.
 
+use super::see::see_ge;
 use crate::board::Board;
 use crate::eval::piece_value;
 use crate::moves::{Move, MoveList, MAX_MOVES};
@@ -34,7 +39,11 @@ const TACTICAL: i32 = 1 << 20;
 const FIRST_KILLER: i32 = TACTICAL - 1;
 const SECOND_KILLER: i32 = TACTICAL - 2;
 
-/// Note d'une sous-promotion tranquille, sous toutes les notes d'historique.
+/// Base des prises qui perdent du matériel, sous toutes les notes
+/// d'historique.
+const BAD_TACTICAL: i32 = -(1 << 19);
+
+/// Note d'une sous-promotion tranquille, sous toutes les autres.
 const UNDERPROMOTION: i32 = -TACTICAL;
 
 /// Plafond, en valeur absolue, des notes d'historique.
@@ -173,6 +182,122 @@ impl Default for History {
     }
 }
 
+/// Un coup tel que le voit l'historique des suites : la pièce jouée (couleur
+/// comprise) et sa case d'arrivée.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PieceTo(u16);
+
+/// Nombre de valeurs de [`PieceTo`] : 12 pièces × 64 cases.
+const PIECE_TO: usize = 12 * 64;
+
+impl PieceTo {
+    /// Le coup `mv`, pas encore joué dans `board`.
+    #[inline]
+    pub fn of(board: &Board, mv: Move) -> PieceTo {
+        let piece = board
+            .piece_on(mv.from())
+            .expect("une pièce sur la case de départ");
+        let piece = piece.color.index() * 6 + piece.kind.index();
+        PieceTo((piece * 64 + mv.to().index()) as u16)
+    }
+
+    #[inline]
+    fn index(self) -> usize {
+        usize::from(self.0)
+    }
+}
+
+/// Historique des suites de coups (« continuation history ») : une note par
+/// couple (coup joué plus haut dans la ligne, coup tranquille). Avec le
+/// dernier coup de l'adversaire, elle dit quelles réponses lui conviennent ;
+/// avec l'avant-dernier coup, joué par le même camp, quels coups le
+/// prolongent bien. Elle monte et baisse comme [`History`], mais distingue
+/// les situations que l'historique simple confond.
+pub struct ContinuationHistory {
+    /// `PIECE_TO` lignes (le coup précédent) de `PIECE_TO` notes.
+    table: Vec<i16>,
+}
+
+impl ContinuationHistory {
+    pub fn new() -> ContinuationHistory {
+        ContinuationHistory {
+            table: vec![0; PIECE_TO * PIECE_TO],
+        }
+    }
+
+    /// Note du coup `mv` joué après `previous`, entre `-HISTORY_MAX` et
+    /// `HISTORY_MAX`.
+    #[inline]
+    pub fn get(&self, previous: PieceTo, mv: PieceTo) -> i32 {
+        i32::from(self.table[previous.index() * PIECE_TO + mv.index()])
+    }
+
+    /// Après `previous`, le coup tranquille `best` a provoqué une coupure à la
+    /// profondeur `depth`, après l'échec des coups tranquilles `tried`.
+    pub fn update(
+        &mut self,
+        previous: PieceTo,
+        best: PieceTo,
+        tried: impl IntoIterator<Item = PieceTo>,
+        depth: u32,
+    ) {
+        let bonus = history_bonus(depth);
+        self.apply(previous, best, bonus);
+        for mv in tried {
+            self.apply(previous, mv, -bonus);
+        }
+    }
+
+    #[inline]
+    fn apply(&mut self, previous: PieceTo, mv: PieceTo, bonus: i32) {
+        let entry = &mut self.table[previous.index() * PIECE_TO + mv.index()];
+        let value = i32::from(*entry);
+        *entry = (value + bonus - value * bonus.abs() / HISTORY_MAX) as i16;
+    }
+}
+
+impl Default for ContinuationHistory {
+    fn default() -> ContinuationHistory {
+        ContinuationHistory::new()
+    }
+}
+
+/// Ce que les historiques disent des coups tranquilles d'un nœud :
+/// l'historique simple, et l'historique des suites pour le dernier et
+/// l'avant-dernier coup de la ligne (s'il y en a : aucun avant la racine,
+/// aucun pour un coup nul).
+#[derive(Copy, Clone)]
+pub struct HistoryView<'a> {
+    pub history: &'a History,
+    pub continuation: &'a ContinuationHistory,
+    pub previous: [Option<PieceTo>; 2],
+}
+
+impl<'a> HistoryView<'a> {
+    /// L'historique simple seul.
+    pub fn plain(history: &'a History) -> HistoryView<'a> {
+        static EMPTY: std::sync::OnceLock<ContinuationHistory> = std::sync::OnceLock::new();
+        HistoryView {
+            history,
+            continuation: EMPTY.get_or_init(ContinuationHistory::new),
+            previous: [None; 2],
+        }
+    }
+
+    /// Note du coup tranquille `mv` : la somme des historiques.
+    #[inline]
+    pub fn quiet_score(&self, board: &Board, mv: Move) -> i32 {
+        let mut score = self.history.get(board.side_to_move(), mv);
+        if self.previous.iter().any(Option::is_some) {
+            let piece_to = PieceTo::of(board, mv);
+            for &previous in self.previous.iter().flatten() {
+                score += self.continuation.get(previous, piece_to);
+            }
+        }
+        score
+    }
+}
+
 /// Bonus d'historique d'une coupure à la profondeur `depth` : 16 × depth²,
 /// plafonné à 1024 (profondeur 8).
 #[inline]
@@ -187,12 +312,17 @@ fn score(
     mv: Move,
     tt_move: Option<Move>,
     killers: [Move; 2],
-    history: &History,
+    history: &HistoryView,
 ) -> i32 {
     if tt_move == Some(mv) {
         TT_MOVE
     } else if is_tactical(mv) {
-        TACTICAL + mvv_lva(board, mv)
+        let base = if see_ge(board, mv, 0) {
+            TACTICAL
+        } else {
+            BAD_TACTICAL
+        };
+        base + mvv_lva(board, mv)
     } else if mv == killers[0] {
         FIRST_KILLER
     } else if mv == killers[1] {
@@ -200,7 +330,7 @@ fn score(
     } else if mv.is_promotion() {
         UNDERPROMOTION
     } else {
-        history.get(board.side_to_move(), mv)
+        history.quiet_score(board, mv)
     }
 }
 
@@ -220,7 +350,7 @@ impl MovePicker {
         moves: &MoveList,
         tt_move: Option<Move>,
         killers: [Move; 2],
-        history: &History,
+        history: &HistoryView,
     ) -> MovePicker {
         let mut picker = MovePicker::empty();
         for &mv in moves.iter() {
@@ -293,7 +423,8 @@ mod tests {
         killers: [Move; 2],
         history: &History,
     ) -> Vec<String> {
-        MovePicker::new(board, &board.legal_moves(), tt_move, killers, history)
+        let history = HistoryView::plain(history);
+        MovePicker::new(board, &board.legal_moves(), tt_move, killers, &history)
             .map(|mv| mv.to_string())
             .collect()
     }
@@ -332,6 +463,19 @@ mod tests {
         // Puis les coups tranquilles.
         let board = Board::from_fen(CAPTURES).unwrap();
         for text in &moves[5..] {
+            assert!(!parse(&board, text).is_capture(), "{text}");
+        }
+    }
+
+    #[test]
+    fn losing_captures_come_after_the_quiet_moves() {
+        // Dxd5 perd la dame contre le pion défendu par e6 : la prise est
+        // essayée après tous les coups tranquilles.
+        let fen = "4k3/8/4p3/3p4/8/8/8/3QK3 w - - 0 1";
+        let moves = order(fen, None);
+        assert_eq!(moves.last().unwrap(), "d1d5");
+        let board = Board::from_fen(fen).unwrap();
+        for text in &moves[..moves.len() - 1] {
             assert!(!parse(&board, text).is_capture(), "{text}");
         }
     }
@@ -401,6 +545,50 @@ mod tests {
         // Une coupure dans l'autre sens ramène la note vers zéro.
         history.update(Color::White, f2, &[a4], 8);
         assert!(history.get(Color::White, a4) < HISTORY_MAX * 9 / 10);
+    }
+
+    #[test]
+    fn continuation_history_depends_on_the_previous_move() {
+        let board = Board::from_fen(CAPTURES).unwrap();
+        let [a4, h5, f2] = ["c3a4", "e2h5", "e1f2"].map(|text| parse(&board, text));
+        let [a4, h5, f2] = [a4, h5, f2].map(|mv| PieceTo::of(&board, mv));
+        // Deux coups précédents des noirs, vus de la position après eux : on
+        // se contente ici de deux valeurs distinctes.
+        let black = Board::from_fen("4k3/8/8/1p1q4/4P3/2N5/4B3/3QK3 b - - 0 1").unwrap();
+        let qd6 = PieceTo::of(&black, parse(&black, "d5d6"));
+        let ke7 = PieceTo::of(&black, parse(&black, "e8e7"));
+        let mut continuation = ContinuationHistory::new();
+        // Après Dd6, h5 a coupé après l'échec de f2.
+        continuation.update(qd6, h5, [f2], 6);
+        assert!(continuation.get(qd6, h5) > 0);
+        assert!(continuation.get(qd6, f2) < 0);
+        assert_eq!(continuation.get(qd6, a4), 0);
+        // Après Re7, rien n'est connu.
+        assert_eq!(continuation.get(ke7, h5), 0);
+        // Les notes restent bornées.
+        for _ in 0..1000 {
+            continuation.update(ke7, a4, [f2], 20);
+        }
+        assert!(continuation.get(ke7, a4) <= HISTORY_MAX);
+        assert!(continuation.get(ke7, f2) >= -HISTORY_MAX);
+
+        // La note d'un coup tranquille additionne les historiques.
+        let mut history = History::new();
+        history.update(Color::White, parse(&board, "e2h5"), &[], 4);
+        let view = HistoryView {
+            history: &history,
+            continuation: &continuation,
+            previous: [Some(qd6), None],
+        };
+        let h5_move = parse(&board, "e2h5");
+        assert_eq!(
+            view.quiet_score(&board, h5_move),
+            history.get(Color::White, h5_move) + continuation.get(qd6, h5)
+        );
+        assert_eq!(
+            HistoryView::plain(&history).quiet_score(&board, h5_move),
+            history.get(Color::White, h5_move)
+        );
     }
 
     #[test]

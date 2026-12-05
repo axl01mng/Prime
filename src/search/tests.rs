@@ -37,20 +37,27 @@ fn evaluators() -> [Evaluator; 2] {
     [Evaluator::Classic, Evaluator::Network(net)]
 }
 
-/// Recherche exacte : sans coup nul ni réduction des coups tardifs, et sans
-/// table de transposition si `mb` vaut 0. Son score est celui du minimax.
+/// Recherche exacte : sans coup nul, ni réduction des coups tardifs, ni
+/// élagage près de l'horizon, ni changement de profondeur (extension des
+/// échecs, réduction des nœuds inconnus), et sans table de transposition si
+/// `mb` vaut 0. Son score est celui du minimax.
 fn exact_searcher(mb: usize, evaluator: Evaluator) -> Searcher {
     let mut searcher = pruning(mb, false, false);
     searcher.set_evaluator(evaluator);
     searcher
 }
 
-/// Recherche avec une table de `mb` Mo, et les élagages sélectifs choisis.
+/// Recherche avec une table de `mb` Mo, et les élagages sélectifs choisis
+/// (coup nul, réduction des coups tardifs). Les élagages près de l'horizon
+/// et les changements de profondeur restent désactivés : d'autres tests les
+/// vérifient à part.
 fn pruning(mb: usize, null_move: bool, reductions: bool) -> Searcher {
     let mut searcher = Searcher::with_hash_mb(mb);
     searcher.set_evaluator(Evaluator::Classic);
     searcher.null_move_pruning = null_move;
     searcher.late_move_reductions = reductions;
+    searcher.forward_pruning = false;
+    searcher.extensions = false;
     searcher
 }
 
@@ -205,7 +212,9 @@ fn pruning_and_ordering_cut_the_tree() {
 fn principal_variation_leads_to_the_score() {
     // La variante principale va jusqu'à une position calme, dont l'évaluation
     // statique est le score de la racine (au signe près, selon le camp au
-    // trait). Avec ou sans table de transposition.
+    // trait). Avec ou sans table de transposition. Elle peut être plus courte
+    // que la profondeur demandée : un nœud que la table ne connaît pas est
+    // cherché moins profondément.
     for evaluator in evaluators() {
         for (fen, depth) in [
             (REFERENCE_POSITIONS[0].fen, 5),
@@ -218,7 +227,11 @@ fn principal_variation_leads_to_the_score() {
                 let mut searcher = Searcher::with_hash_mb(mb);
                 searcher.set_evaluator(evaluator);
                 let result = searcher.search(&mut board, depth);
-                assert!(result.pv.len() >= depth as usize, "{fen} : {:?}", result.pv);
+                assert!(
+                    result.pv.len() * 2 >= depth as usize,
+                    "{fen} : {:?}",
+                    result.pv
+                );
                 for &mv in &result.pv {
                     assert!(board.legal_moves().contains(&mv), "{mv} illégal");
                     board.make_move(mv);
@@ -285,11 +298,14 @@ fn quiescence_resolves_exchanges() {
 
 #[test]
 fn the_transposition_table_remembers_previous_searches() {
+    // La seconde recherche profite de la première. Le gain reste modéré : les
+    // nœuds coupés sans recherche (positions trop belles, coup nul) ne sont
+    // pas enregistrés, et sont donc visités de nouveau.
     let mut searcher = classic();
-    let first = searcher.search(&mut Board::startpos(), 6);
-    let second = searcher.search(&mut Board::startpos(), 6);
+    let first = searcher.search(&mut Board::startpos(), 8);
+    let second = searcher.search(&mut Board::startpos(), 8);
     assert!(
-        second.nodes * 2 < first.nodes,
+        second.nodes * 4 < first.nodes * 3,
         "{} puis {}",
         first.nodes,
         second.nodes
@@ -297,7 +313,7 @@ fn the_transposition_table_remembers_previous_searches() {
     // Une table vidée oublie tout.
     searcher.clear_hash();
     assert_eq!(
-        searcher.search(&mut Board::startpos(), 6).nodes,
+        searcher.search(&mut Board::startpos(), 8).nodes,
         first.nodes
     );
 }
@@ -345,6 +361,29 @@ fn selective_pruning_shrinks_the_tree() {
         assert!(null_move < exact, "{name} : {null_move} contre {exact}");
         assert!(reductions < exact, "{name} : {reductions} contre {exact}");
         assert!(both * 2 < exact, "{name} : {both} contre {exact}");
+    }
+}
+
+#[test]
+fn forward_pruning_shrinks_the_tree() {
+    // Les élagages près de l'horizon (positions trop belles, coups sans
+    // espoir, coups tardifs, prises perdantes) réduisent nettement l'arbre à
+    // profondeur égale, et la recherche rend toujours un coup légal.
+    for (position, depth) in [(0, 8), (1, 6), (2, 10), (5, 7)] {
+        let fen = REFERENCE_POSITIONS[position].fen;
+        let nodes = |forward_pruning| {
+            let mut searcher = pruning(16, true, true);
+            searcher.forward_pruning = forward_pruning;
+            let result = searcher.search(&mut board(fen), depth);
+            assert!(board(fen)
+                .legal_moves()
+                .contains(&result.best_move.unwrap()));
+            result.nodes
+        };
+        let without = nodes(false);
+        let with = nodes(true);
+        let name = REFERENCE_POSITIONS[position].name;
+        assert!(with * 2 < without, "{name} : {with} contre {without}");
     }
 }
 

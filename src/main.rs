@@ -323,13 +323,13 @@ fn cmd_bench(args: &[String]) -> ExitCode {
 /// Profondeur du banc d'essai de la recherche pour chaque position de
 /// référence, choisie pour que chacune prenne une fraction de seconde.
 const SEARCH_BENCH_DEPTHS: &[(&str, u32)] = &[
-    ("startpos", 12),
-    ("kiwipete", 10),
-    ("position3", 18),
-    ("position4", 11),
-    ("position4-mirrored", 11),
-    ("position5", 13),
-    ("position6", 12),
+    ("startpos", 16),
+    ("kiwipete", 17),
+    ("position3", 25),
+    ("position4", 18),
+    ("position4-mirrored", 18),
+    ("position5", 17),
+    ("position6", 18),
 ];
 
 /// Recherche jusqu'à une profondeur fixe sur les positions de référence, table

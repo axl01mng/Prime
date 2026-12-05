@@ -8,8 +8,13 @@
 //!   transposition fournit le meilleur coup connu de chaque position déjà vue.
 //!   Ainsi ordonnée, la recherche à la profondeur n coûte moins cher qu'une
 //!   recherche directe, et elle peut s'arrêter à tout moment.
-//! - **Tri des coups** ([`ordering`]) : coup de la table, puis prises par
-//!   MVV-LVA, puis coups killers, puis coups tranquilles selon l'historique.
+//! - **Fenêtre d'aspiration** : à partir de la profondeur 4, la racine est
+//!   cherchée dans une fenêtre étroite autour du score de l'itération
+//!   précédente, élargie et cherchée de nouveau si le score en sort.
+//! - **Tri des coups** ([`ordering`]) : coup de la table, puis prises qui ne
+//!   perdent pas de matériel (MVV-LVA et [`see`]), coups killers, coups
+//!   tranquilles selon l'historique (simple et des suites de coups), et enfin
+//!   prises perdantes.
 //! - **Table de transposition** ([`tt`]) : coupe les positions déjà cherchées
 //!   assez profondément.
 //! - **Recherche à fenêtre nulle** (PVS) : le premier coup de chaque nœud est
@@ -17,23 +22,35 @@
 //!   nulle `[alpha, alpha + 1]`, qui répond seulement « mieux qu'alpha ou
 //!   non » à moindre coût. Un coup qui fait mieux est cherché de nouveau,
 //!   avec la fenêtre complète. Le résultat reste exact.
+//! - **Extension des échecs** : un coup qui donne échec est cherché un
+//!   demi-coup plus loin, la réponse étant forcée.
 //! - **Réduction des coups tardifs** (LMR) : grâce au tri, un coup tranquille
 //!   essayé tard a peu de chances d'être le meilleur. Il est d'abord cherché
-//!   moins profondément ; s'il surprend en faisant mieux qu'alpha, il est
-//!   cherché de nouveau à pleine profondeur.
+//!   moins profondément, d'autant moins que l'historique le juge mauvais ;
+//!   s'il surprend en faisant mieux qu'alpha, il est cherché de nouveau à
+//!   pleine profondeur.
+//! - **Réduction des nœuds inconnus** : un nœud dont la table ne connaît
+//!   aucun coup est cherché un demi-coup moins profond.
 //! - **Élagage par coup nul** : si le camp au trait, même en passant son tour,
 //!   garde un score d'au moins bêta (recherche réduite), la position est
 //!   coupée sans examiner ses coups.
+//! - **Élagages près de l'horizon**, d'après l'évaluation statique : une
+//!   position dont l'évaluation dépasse largement bêta est coupée (« reverse
+//!   futility pruning ») ; ne sont pas cherchés les coups tranquilles qui ne
+//!   peuvent pas ramener le score à alpha (« futility pruning »), les coups
+//!   tranquilles les plus tardifs (« late move pruning ») et les coups qui
+//!   perdent trop de matériel ([`see`]). Jamais sur la variante principale,
+//!   ni en échec, ni pour un coup qui donne échec.
 //! - **Recherche de quiescence** : à l'horizon, au lieu d'évaluer une position
 //!   en plein échange, la recherche continue avec les seules prises (et
 //!   promotions en dame) jusqu'à une position calme. Le camp au trait peut
 //!   toujours refuser de prendre (« stand pat ») : l'évaluation statique est
-//!   une borne inférieure de son score.
+//!   une borne inférieure de son score. Les prises qui perdent du matériel,
+//!   ou qui ne peuvent pas ramener le score à alpha, sont écartées.
 //!
-//! La réduction des coups tardifs et l'élagage par coup nul sont des paris :
-//! ils peuvent manquer un coup que la recherche complète aurait vu, en échange
-//! d'un arbre bien plus petit, donc d'une recherche plus profonde dans le même
-//! temps.
+//! Ces réductions et ces élagages sont des paris : ils peuvent manquer un coup
+//! que la recherche complète aurait vu, en échange d'un arbre bien plus petit,
+//! donc d'une recherche plus profonde dans le même temps.
 //!
 //! [`Searcher::search`] cherche jusqu'à une profondeur donnée (ligne de
 //! commande, tests, banc d'essai) ; [`Searcher::think`] cherche sous des
@@ -84,6 +101,7 @@
 //! l'atteint donne mat.
 
 pub mod ordering;
+pub mod see;
 pub mod tt;
 
 #[cfg(test)]
@@ -99,7 +117,11 @@ use crate::board::Board;
 use crate::eval::{self, Value};
 use crate::moves::{Move, MoveList};
 use crate::nnue::{self, Network, NnueStack};
-use ordering::{is_tactical, History, Killers, MovePicker, NO_KILLERS};
+use ordering::{
+    is_tactical, ContinuationHistory, History, HistoryView, Killers, MovePicker, PieceTo,
+    NO_KILLERS,
+};
+use see::{captured_value, see_ge};
 use tt::{Bound, TranspositionTable, DEFAULT_HASH_MB};
 
 /// Profondeur maximale de l'arbre, en demi-coups depuis la racine
@@ -314,13 +336,67 @@ fn late_move_reduction(depth: u32, move_number: usize, pv_node: bool) -> u32 {
     reduction.min(depth.saturating_sub(2))
 }
 
-/// Réduction de l'élagage par coup nul : 2 demi-coups, 3 au-delà de la
-/// profondeur 6 (« coup nul adaptatif »).
-fn null_move_reduction(depth: u32) -> u32 {
-    if depth > 6 {
-        3
+/// Réduction de l'élagage par coup nul, demi-coup du coup nul compris :
+/// 3 demi-coups, un de plus tous les 5 demi-coups de profondeur, et un de
+/// plus par tranche de 256 centipions d'avance de l'évaluation sur bêta
+/// (3 au plus). Plus la position paraît sûre, plus la vérification peut être
+/// superficielle.
+fn null_move_reduction(depth: u32, margin: Value) -> u32 {
+    3 + depth / 5 + (margin / 256).clamp(0, 3) as u32
+}
+
+/// Évaluation statique absente : le camp au trait est en échec.
+const NO_EVAL: Value = -INFINITY;
+
+/// Élagage des positions trop belles : profondeur maximale, et marge par
+/// demi-coup restant.
+const RFP_MAX_DEPTH: u32 = 8;
+const RFP_MARGIN: Value = 75;
+
+/// Élagage des coups tranquilles sans espoir : profondeur maximale, marge de
+/// base et marge par demi-coup restant.
+const FUTILITY_MAX_DEPTH: u32 = 6;
+const FUTILITY_BASE: Value = 90;
+const FUTILITY_MARGIN: Value = 60;
+
+/// Élagage des coups tranquilles tardifs : profondeur maximale.
+const LMP_MAX_DEPTH: u32 = 8;
+
+/// Élagage des coups qui perdent du matériel : profondeur maximale, et perte
+/// tolérée par demi-coup restant (coups tranquilles) ou par carré de la
+/// profondeur restante (prises).
+const SEE_PRUNING_MAX_DEPTH: u32 = 8;
+const SEE_QUIET_MARGIN: Value = 64;
+const SEE_TACTICAL_MARGIN: Value = 20;
+
+/// Quiescence : marge ajoutée à la valeur de la pièce prise, en deçà de
+/// laquelle la prise ne peut pas ramener le score jusqu'à alpha.
+const DELTA_MARGIN: Value = 200;
+
+/// Fenêtre d'aspiration : profondeur à partir de laquelle la racine est
+/// cherchée dans une fenêtre étroite, demi-largeur initiale de la fenêtre, et
+/// demi-largeur au-delà de laquelle la fenêtre redevient complète.
+const ASPIRATION_MIN_DEPTH: u32 = 4;
+const ASPIRATION_WINDOW: Value = 20;
+const ASPIRATION_MAX_WINDOW: Value = 1000;
+
+/// Profondeur minimale pour réduire d'un demi-coup un nœud que la table ne
+/// connaît pas (« internal iterative reduction »).
+const IIR_MIN_DEPTH: u32 = 4;
+
+/// Note d'historique qui vaut un demi-coup de réduction en plus (note
+/// négative) ou en moins (note positive), dans la limite de deux.
+const LMR_HISTORY_STEP: i32 = 8192;
+
+/// Nombre de coups tranquilles examinés à la profondeur `depth` avant
+/// d'élaguer les suivants : `(3 + depth²) / 2`, le double quand
+/// l'évaluation s'améliore.
+fn late_move_pruning_threshold(depth: u32, improving: bool) -> usize {
+    let count = (3 + depth * depth) as usize;
+    if improving {
+        count
     } else {
-        2
+        count / 2
     }
 }
 
@@ -367,11 +443,14 @@ pub struct Searcher {
     /// Nombre de fils de recherche, fil principal compris.
     threads: usize,
     evaluator: Evaluator,
-    /// Élagage par coup nul et réduction des coups tardifs : ils ne
-    /// garantissent pas le score exact. Les tests les désactivent pour
-    /// comparer la recherche à un minimax.
+    /// Élagage par coup nul, réduction des coups tardifs, élagages près de
+    /// l'horizon, extension des échecs et réduction des nœuds inconnus : ils
+    /// ne garantissent pas le score exact à une profondeur donnée. Les tests
+    /// les désactivent pour comparer la recherche à un minimax.
     null_move_pruning: bool,
     late_move_reductions: bool,
+    forward_pruning: bool,
+    extensions: bool,
     /// Ordre d'arrêt, partagé avec le fil qui lit les commandes UCI.
     stop: Arc<AtomicBool>,
 }
@@ -392,6 +471,8 @@ impl Searcher {
             evaluator: Evaluator::embedded(),
             null_move_pruning: true,
             late_move_reductions: true,
+            forward_pruning: true,
+            extensions: true,
             stop: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -493,6 +574,8 @@ impl Searcher {
             evaluator: self.evaluator,
             null_move_pruning: self.null_move_pruning,
             late_move_reductions: self.late_move_reductions,
+            forward_pruning: self.forward_pruning,
+            extensions: self.extensions,
             start,
         };
         if threads == 1 {
@@ -553,6 +636,8 @@ struct Shared<'a> {
     evaluator: Evaluator,
     null_move_pruning: bool,
     late_move_reductions: bool,
+    forward_pruning: bool,
+    extensions: bool,
     /// Début de la recherche.
     start: Instant,
 }
@@ -573,6 +658,21 @@ struct Worker<'a> {
     nnue: Option<NnueStack<'static>>,
     null_move_pruning: bool,
     late_move_reductions: bool,
+    forward_pruning: bool,
+    extensions: bool,
+    /// Historique des suites de coups.
+    continuation: ContinuationHistory,
+    /// Évaluation statique de chaque nœud de la ligne en cours, par
+    /// demi-coup depuis la racine ([`NO_EVAL`] en échec).
+    evals: [Value; MAX_PLY],
+    /// Coup joué depuis chaque nœud de la ligne en cours (`None` pour un
+    /// coup nul), vu par l'historique des suites.
+    played: [Option<PieceTo>; MAX_PLY],
+    /// Profondeur de l'itération en cours.
+    root_depth: u32,
+    /// Score de la dernière itération achevée, centre de la fenêtre
+    /// d'aspiration de la suivante.
+    previous_score: Option<Value>,
     nodes: u64,
     seldepth: usize,
     /// Meilleur coup de l'itération précédente, essayé en premier.
@@ -609,6 +709,13 @@ impl<'a> Worker<'a> {
             },
             null_move_pruning: shared.null_move_pruning,
             late_move_reductions: shared.late_move_reductions,
+            forward_pruning: shared.forward_pruning,
+            extensions: shared.extensions,
+            continuation: ContinuationHistory::new(),
+            evals: [NO_EVAL; MAX_PLY],
+            played: [None; MAX_PLY],
+            root_depth: 0,
+            previous_score: None,
             nodes: 0,
             seldepth: 0,
             root_best: None,
@@ -698,17 +805,47 @@ impl<'a> Worker<'a> {
     /// Si elle est interrompue, le score est celui du meilleur des coups
     /// entièrement cherchés (`None` s'il n'y en a aucun), et la variante
     /// principale est la sienne.
+    ///
+    /// À partir de la profondeur [`ASPIRATION_MIN_DEPTH`], la recherche part
+    /// d'une fenêtre étroite autour du score de l'itération précédente
+    /// (fenêtre d'aspiration) : le score bouge peu d'une profondeur à
+    /// l'autre, et une fenêtre étroite coupe davantage. Si le score en sort,
+    /// la fenêtre s'élargit de ce côté et la recherche recommence.
     fn search_root(&mut self, board: &mut Board, depth: u32) -> Option<Value> {
         self.seldepth = 0;
-        self.root_score = -INFINITY;
-        if let Some(stack) = &mut self.nnue {
-            stack.reset(board);
+        self.root_depth = depth;
+        let mut window = ASPIRATION_WINDOW;
+        let (mut alpha, mut beta) = match self.previous_score {
+            Some(score) if depth >= ASPIRATION_MIN_DEPTH && !is_mate_score(score) => {
+                (score - window, score + window)
+            }
+            _ => (-INFINITY, INFINITY),
+        };
+        loop {
+            self.root_score = -INFINITY;
+            if let Some(stack) = &mut self.nnue {
+                stack.reset(board);
+            }
+            let score = self.negamax(board, depth, 0, alpha, beta);
+            if self.stopped {
+                return (!self.pv.line(0).is_empty()).then_some(self.root_score);
+            }
+            if score <= alpha {
+                // Sous la fenêtre : alpha recule, bêta se rapproche.
+                beta = (alpha + beta) / 2;
+                alpha = (score - window).max(-INFINITY);
+            } else if score >= beta {
+                beta = (score + window).min(INFINITY);
+            } else {
+                self.previous_score = Some(score);
+                return Some(score);
+            }
+            window += window / 2;
+            if window > ASPIRATION_MAX_WINDOW || is_mate_score(score) {
+                alpha = -INFINITY;
+                beta = INFINITY;
+            }
         }
-        let score = self.negamax(board, depth, 0, -INFINITY, INFINITY);
-        if self.stopped {
-            return (!self.pv.line(0).is_empty()).then_some(self.root_score);
-        }
-        Some(score)
     }
 
     /// Nœuds visités par tous les fils.
@@ -798,6 +935,24 @@ impl<'a> Worker<'a> {
         }
     }
 
+    /// Les deux derniers coups de la ligne qui mène au nœud `ply`, le plus
+    /// récent d'abord (`None` avant la racine ou pour un coup nul).
+    #[inline]
+    fn previous_moves(&self, ply: usize) -> [Option<PieceTo>; 2] {
+        let played = |back: usize| ply.checked_sub(back).and_then(|ply| self.played[ply]);
+        [played(1), played(2)]
+    }
+
+    /// Ce que les historiques disent des coups tranquilles du nœud `ply`.
+    #[inline]
+    fn history_view(&self, ply: usize) -> HistoryView<'_> {
+        HistoryView {
+            history: &self.history,
+            continuation: &self.continuation,
+            previous: self.previous_moves(ply),
+        }
+    }
+
     /// Évaluation statique de la position courante, du point de vue du camp
     /// au trait : la même que [`Evaluator::evaluate`], plus vite.
     #[inline]
@@ -844,7 +999,7 @@ impl<'a> Worker<'a> {
     fn negamax(
         &mut self,
         board: &mut Board,
-        depth: u32,
+        mut depth: u32,
         ply: usize,
         mut alpha: Value,
         beta: Value,
@@ -862,9 +1017,9 @@ impl<'a> Worker<'a> {
         // l'intérieur de la fenêtre ne coupe pas : le nœud est alors sur la
         // variante principale, qu'on veut reconstituer en entier.
         let hash = board.hash();
-        let mut tt_move = None;
-        if let Some(hit) = self.tt.probe(hash, ply) {
-            tt_move = hit.mv;
+        let tt_hit = self.tt.probe(hash, ply);
+        let tt_move = tt_hit.and_then(|hit| hit.mv);
+        if let Some(hit) = tt_hit {
             if ply > 0 && hit.depth >= depth {
                 let cutoff = match hit.bound {
                     Bound::Exact => hit.score <= alpha || hit.score >= beta,
@@ -897,6 +1052,60 @@ impl<'a> Worker<'a> {
 
         let in_check = board.in_check();
 
+        // Nœud que la table ne connaît pas : sans coup à essayer d'abord, sa
+        // recherche serait chère et mal ordonnée. Elle se fait un demi-coup
+        // moins profond ; l'itération suivante, qui trouvera un coup dans la
+        // table, ira plus loin.
+        if self.extensions && ply > 0 && depth >= IIR_MIN_DEPTH && tt_move.is_none() {
+            depth -= 1;
+        }
+
+        // Évaluation statique, sauf en échec : le camp au trait doit d'abord
+        // parer, sa position ne se juge pas en l'état. Un score de la table
+        // qui la borne du bon côté l'affine : c'est le résultat d'une
+        // recherche.
+        let static_eval = if in_check {
+            NO_EVAL
+        } else {
+            self.evaluate(board)
+        };
+        let eval = match tt_hit {
+            Some(hit)
+                if !in_check
+                    && !is_mate_score(hit.score)
+                    && match hit.bound {
+                        Bound::Exact => true,
+                        Bound::Lower => hit.score > static_eval,
+                        Bound::Upper => hit.score < static_eval,
+                    } =>
+            {
+                hit.score
+            }
+            _ => static_eval,
+        };
+        self.evals[ply] = static_eval;
+        // L'évaluation progresse depuis le dernier coup du même camp : une
+        // position trop belle est coupée plus volontiers, et les coups
+        // tranquilles tardifs sont élagués moins tôt.
+        let improving = !in_check
+            && ply >= 2
+            && self.evals[ply - 2] != NO_EVAL
+            && static_eval > self.evals[ply - 2];
+
+        // Élagage des positions trop belles : près de l'horizon, une
+        // évaluation qui dépasse bêta d'une marge proportionnelle à la
+        // profondeur restante coupe le nœud sans recherche. L'adversaire a
+        // peu de chances de renverser un tel écart en si peu de coups.
+        if self.forward_pruning
+            && !pv_node
+            && !in_check
+            && depth <= RFP_MAX_DEPTH
+            && !is_mate_score(beta)
+            && eval - RFP_MARGIN * (depth - u32::from(improving)) as Value >= beta
+        {
+            return (eval + beta) / 2;
+        }
+
         // Élagage par coup nul : si, même en passant son tour, le camp au
         // trait garde au moins bêta (recherche réduite), un vrai coup ferait
         // a priori encore mieux, et la position est coupée. Le raisonnement
@@ -911,9 +1120,10 @@ impl<'a> Worker<'a> {
             && board.last_move() != Some(Move::NULL)
             && board.has_non_pawn_material(board.side_to_move())
             && !is_mate_score(beta)
-            && self.evaluate(board) >= beta
+            && eval >= beta
         {
-            let reduced = depth.saturating_sub(1 + null_move_reduction(depth));
+            let reduced = depth.saturating_sub(null_move_reduction(depth, eval - beta));
+            self.played[ply] = None;
             self.make_null_move(board);
             let score = -self.negamax(board, reduced, ply + 1, -beta, -beta + 1);
             self.unmake_null_move(board);
@@ -934,49 +1144,101 @@ impl<'a> Worker<'a> {
             tt_move
         };
         let killers = self.killers.get(ply);
-        let picker = MovePicker::new(board, &moves, first, killers, &self.history);
+        let picker = MovePicker::new(board, &moves, first, killers, &self.history_view(ply));
         let original_alpha = alpha;
         let mut best = -INFINITY;
         let mut best_move = None;
         // Coups tranquilles déjà cherchés sans provoquer de coupure.
         let mut quiets_tried = MoveList::new();
-        for (index, mv) in picker.enumerate() {
+        // Coups cherchés, et coups tranquilles rencontrés (cherchés ou non).
+        let mut searched = 0;
+        let mut quiets_seen = 0;
+        // Les coups ne sont élagués qu'hors de la variante principale, hors
+        // échec, et une fois qu'un coup cherché a montré une issue au mat. Un
+        // coup qui donne échec est toujours cherché.
+        let prune_moves = self.forward_pruning && !pv_node && !in_check;
+        for mv in picker {
             let quiet = !is_tactical(mv);
+            if quiet {
+                quiets_seen += 1;
+            }
+            let gives_check = board.gives_check(mv);
+            if prune_moves && !gives_check && best > -MATE_BOUND {
+                // Passé un certain nombre de coups tranquilles, les suivants,
+                // que le tri juge les moins prometteurs, ne sont plus cherchés.
+                if quiet
+                    && depth <= LMP_MAX_DEPTH
+                    && quiets_seen > late_move_pruning_threshold(depth, improving)
+                {
+                    continue;
+                }
+                // Un coup tranquille change peu l'évaluation : si, même
+                // augmentée d'une marge, elle reste sous alpha, il n'est pas
+                // cherché.
+                if quiet
+                    && depth <= FUTILITY_MAX_DEPTH
+                    && eval + FUTILITY_BASE + FUTILITY_MARGIN * depth as Value <= alpha
+                {
+                    continue;
+                }
+                // Un coup qui perd trop de matériel n'est pas cherché.
+                let tolerated = if quiet {
+                    SEE_QUIET_MARGIN * depth as Value
+                } else {
+                    SEE_TACTICAL_MARGIN * (depth * depth) as Value
+                };
+                if depth <= SEE_PRUNING_MAX_DEPTH && !see_ge(board, mv, -tolerated) {
+                    continue;
+                }
+            }
+            // Un coup tranquille tardif est d'abord cherché moins profondément,
+            // sauf s'il donne échec, pare un échec ou est un killer ; d'autant
+            // moins profondément que l'historique le juge mauvais.
+            let reduction = if self.late_move_reductions
+                && quiet
+                && depth >= LMR_MIN_DEPTH
+                && searched >= LMR_MIN_MOVES
+                && !in_check
+                && !killers.contains(&mv)
+                && !gives_check
+            {
+                let history = self.history_view(ply).quiet_score(board, mv);
+                let reduction = late_move_reduction(depth, searched + 1, pv_node) as i32
+                    - (history / LMR_HISTORY_STEP).clamp(-2, 2);
+                reduction.clamp(0, depth as i32 - 2) as u32
+            } else {
+                0
+            };
+            // Un coup qui donne échec est cherché un demi-coup plus loin :
+            // la réponse est forcée, et la menace doit être tirée au clair.
+            // Pas au-delà du double de la profondeur de l'itération, pour que
+            // les suites d'échecs ne prolongent pas la recherche sans fin.
+            let extension =
+                u32::from(self.extensions && gives_check && ply < 2 * self.root_depth as usize);
+            let new_depth = depth - 1 + extension;
+            self.played[ply] = Some(PieceTo::of(board, mv));
             self.make_move(board, mv);
-            let score = if index == 0 {
+            let score = if searched == 0 {
                 // Premier coup, a priori le meilleur : fenêtre complète.
-                -self.negamax(board, depth - 1, ply + 1, -beta, -alpha)
+                -self.negamax(board, new_depth, ply + 1, -beta, -alpha)
             } else {
                 // Coups suivants : une fenêtre nulle suffit à vérifier qu'ils
-                // ne font pas mieux qu'alpha. Les coups tranquilles tardifs
-                // sont d'abord cherchés moins profondément, sauf s'ils
-                // donnent échec, parent un échec ou sont des killers.
-                let reduction = if self.late_move_reductions
-                    && quiet
-                    && depth >= LMR_MIN_DEPTH
-                    && index >= LMR_MIN_MOVES
-                    && !in_check
-                    && !killers.contains(&mv)
-                    && !board.in_check()
-                {
-                    late_move_reduction(depth, index + 1, pv_node)
-                } else {
-                    0
-                };
-                // Après un ordre d'arrêt, le score n'a plus de sens : aucune
-                // nouvelle recherche, qui compterait des nœuds en trop.
+                // ne font pas mieux qu'alpha. Après un ordre d'arrêt, le score
+                // n'a plus de sens : aucune nouvelle recherche, qui compterait
+                // des nœuds en trop.
                 let mut score =
-                    -self.negamax(board, depth - 1 - reduction, ply + 1, -alpha - 1, -alpha);
+                    -self.negamax(board, new_depth - reduction, ply + 1, -alpha - 1, -alpha);
                 if !self.stopped && score > alpha && reduction > 0 {
                     // Mieux qu'attendu : on vérifie à pleine profondeur.
-                    score = -self.negamax(board, depth - 1, ply + 1, -alpha - 1, -alpha);
+                    score = -self.negamax(board, new_depth, ply + 1, -alpha - 1, -alpha);
                 }
                 if !self.stopped && score > alpha && score < beta {
                     // Nouveau meilleur coup d'un nœud PV : son score exact.
-                    score = -self.negamax(board, depth - 1, ply + 1, -beta, -alpha);
+                    score = -self.negamax(board, new_depth, ply + 1, -beta, -alpha);
                 }
                 score
             };
+            searched += 1;
             self.unmake_move(board, mv);
             if self.stopped {
                 return DRAW;
@@ -999,6 +1261,11 @@ impl<'a> Worker<'a> {
                             self.killers.store(ply, mv);
                             let us = board.side_to_move();
                             self.history.update(us, mv, &quiets_tried, depth);
+                            let best = PieceTo::of(board, mv);
+                            for previous in self.previous_moves(ply).into_iter().flatten() {
+                                let tried = quiets_tried.iter().map(|&mv| PieceTo::of(board, mv));
+                                self.continuation.update(previous, best, tried, depth);
+                            }
                         }
                         break;
                     }
@@ -1034,6 +1301,20 @@ impl<'a> Worker<'a> {
         if let Some(score) = self.enter_node(board, ply) {
             return score;
         }
+        // Hors de la variante principale, un score de la table qui suffit à
+        // trancher coupe la recherche, quelle que soit sa profondeur.
+        if beta - alpha == 1 {
+            if let Some(hit) = self.tt.probe(board.hash(), ply) {
+                let cutoff = match hit.bound {
+                    Bound::Exact => true,
+                    Bound::Lower => hit.score >= beta,
+                    Bound::Upper => hit.score <= alpha,
+                };
+                if cutoff {
+                    return hit.score;
+                }
+            }
+        }
         let moves = board.legal_moves();
         let in_check = board.in_check();
         if moves.is_empty() {
@@ -1044,10 +1325,16 @@ impl<'a> Worker<'a> {
         }
 
         let mut best = -INFINITY;
+        let mut stand_pat = NO_EVAL;
         let picker = if in_check {
-            MovePicker::new(board, &moves, None, NO_KILLERS, &self.history)
+            let history = HistoryView {
+                history: &self.history,
+                continuation: &self.continuation,
+                previous: [None; 2],
+            };
+            MovePicker::new(board, &moves, None, NO_KILLERS, &history)
         } else {
-            let stand_pat = self.evaluate(board);
+            stand_pat = self.evaluate(board);
             if stand_pat >= beta {
                 return stand_pat;
             }
@@ -1056,7 +1343,22 @@ impl<'a> Worker<'a> {
             MovePicker::tactical(board, &moves)
         };
 
+        // Hors échec, une prise n'est pas cherchée si elle ne peut pas
+        // ramener le score jusqu'à alpha, même en gagnant la pièce prise sans
+        // contrepartie, ou si elle perd du matériel une fois les échanges
+        // joués.
+        let prune_moves = self.forward_pruning && !in_check;
         for mv in picker {
+            if prune_moves {
+                if mv.promotion().is_none()
+                    && stand_pat + captured_value(board, mv) + DELTA_MARGIN <= alpha
+                {
+                    continue;
+                }
+                if !see_ge(board, mv, 0) {
+                    continue;
+                }
+            }
             self.make_move(board, mv);
             let score = -self.quiescence(board, ply + 1, -beta, -alpha);
             self.unmake_move(board, mv);

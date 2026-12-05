@@ -7,8 +7,8 @@
 //! équilibrée, et si elle n'a pas déjà été tirée.
 //!
 //! Le tirage ne dépend que de la graine et des réglages : la même graine donne
-//! les mêmes positions, tant que l'évaluation ne change pas (une autre
-//! évaluation note les coups autrement). Les recherches utilisent
+//! les mêmes positions, tant que l'évaluation et la recherche ne changent pas
+//! (autrement, les coups sont notés autrement). Les recherches utilisent
 //! l'évaluation classique : un nouveau réseau ne change pas les ouvertures.
 
 use std::collections::HashSet;
