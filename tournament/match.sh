@@ -34,6 +34,13 @@ Options:
       --hash MB         hash table size of each engine (default 16)
       --threads N[,M]   search threads of engine1 and engine2 (default 1;
                         N for both if M is not given)
+      --option1 NAME=VALUE
+      --option2 NAME=VALUE
+                        UCI option sent to engine1 or engine2, for example
+                        --option2 UCI_Elo=2700; repeat for several options
+      --name1 NAME
+      --name2 NAME      player name of engine1 or engine2 (default: the
+                        revision, "worktree" or the file name)
       --sprt E0,E1      sequential probability ratio test: stop as soon as the
                         games tell "engine1 is at most E0 Elo stronger" (H0)
                         from "at least E1 Elo stronger" (H1), with 5 % error
@@ -86,6 +93,10 @@ hash=16
 threads=1
 sprt=
 engines=()
+options1=()
+options2=()
+custom_name1=
+custom_name2=
 
 while (($#)); do
     case $1 in
@@ -93,7 +104,8 @@ while (($#)); do
             usage
             exit 0
             ;;
-        -g | --games | -t | --tc | -c | --concurrency | -o | --openings | --hash | --threads | --sprt)
+        -g | --games | -t | --tc | -c | --concurrency | -o | --openings | --hash | --threads | --sprt | \
+            --option1 | --option2 | --name1 | --name2)
             (($# >= 2)) || die "option $1 needs a value"
             case $1 in
                 -g | --games) games=$2 ;;
@@ -103,6 +115,18 @@ while (($#)); do
                 --hash) hash=$2 ;;
                 --threads) threads=$2 ;;
                 --sprt) sprt=$2 ;;
+                --option1 | --option2)
+                    [[ $2 =~ ^[^=]+=.*$ ]] || die "$1: expected NAME=VALUE, for example UCI_Elo=2700"
+                    if [[ $1 == --option1 ]]; then options1+=("$2"); else options2+=("$2"); fi
+                    ;;
+                --name1)
+                    [[ -n $2 ]] || die "--name1: expected a name"
+                    custom_name1=$2
+                    ;;
+                --name2)
+                    [[ -n $2 ]] || die "--name2: expected a name"
+                    custom_name2=$2
+                    ;;
             esac
             shift 2
             ;;
@@ -185,9 +209,12 @@ name1=$engine_name
 resolve_engine "${engines[1]}"
 bin2=$engine_bin
 name2=$engine_name
-# Le nombre de fils fait partie du nom du joueur : « v0.8.0-t4 ».
+# Le nombre de fils fait partie du nom du joueur : « v0.8.0-t4 ». Un nom
+# donné par --name1 ou --name2 est pris tel quel.
 ((threads1 == 1)) || name1=$name1-t$threads1
 ((threads2 == 1)) || name2=$name2-t$threads2
+[[ -z $custom_name1 ]] || name1=$custom_name1
+[[ -z $custom_name2 ]] || name2=$custom_name2
 # cutechess-cli identifie les joueurs par leur nom.
 [[ $name1 != "$name2" ]] || name2=$name2-2
 
@@ -202,6 +229,10 @@ engine1=(-engine "cmd=$bin1" "name=$name1")
 ((threads1 == 1)) || engine1+=("option.Threads=$threads1")
 engine2=(-engine "cmd=$bin2" "name=$name2")
 ((threads2 == 1)) || engine2+=("option.Threads=$threads2")
+# Options UCI données par --option1 et --option2 (« ${tableau[@]+…} » : un
+# tableau vide n'est pas une erreur avec set -u, même dans les vieux bash).
+for option in ${options1[@]+"${options1[@]}"}; do engine1+=("option.$option"); done
+for option in ${options2[@]+"${options2[@]}"}; do engine2+=("option.$option"); done
 threads_note=
 ((threads1 == 1 && threads2 == 1)) || threads_note=", threads $threads1 vs $threads2"
 
@@ -234,6 +265,8 @@ Games:        $games at $tc, $concurrency at a time, hash $hash MB$threads_note$
 Openings:     $book ($(grep -c . "$book") positions)
 Results:      $pgn
 EOF
+((${#options1[@]} == 0)) || echo "UCI options:  $name1: ${options1[*]}"
+((${#options2[@]} == 0)) || echo "UCI options:  $name2: ${options2[*]}"
 
 status=0
 "$cutechess" "${args[@]}" 2>&1 | tee "$log" || status=$?

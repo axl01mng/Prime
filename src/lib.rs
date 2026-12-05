@@ -2,7 +2,7 @@
 //!
 //! Moteur d'échecs UCI écrit en Rust, sans dépendance externe.
 //!
-//! Organisation du code (v0.9) :
+//! Organisation du code (v1.0) :
 //!
 //! | module       | rôle                                                       |
 //! |--------------|------------------------------------------------------------|
