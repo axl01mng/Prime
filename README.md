@@ -1365,4 +1365,14 @@ Quelques choix techniques :
 | v0.7 | tournois automatisés avec cutechess-cli : matchs entre versions, SPRT, livre d'ouvertures |
 | **v0.8** | recherche multithread (Lazy SMP), table de transposition partagée sans verrou, option `Threads` (**cette version**) |
 | v0.9 | réseau NNUE fait maison : parties de Prime contre lui-même, entraînement en Rust, réseau intégré à l'exécutable |
-| v1.0 | finitions : licence, documentation, version publiable |
+| v1.0 | finitions : documentation, version publiable |
+
+## Licence
+
+Prime est un logiciel libre, distribué sous la licence publique générale GNU
+(GPL), version 3 ou toute version ultérieure : chacun peut l'utiliser,
+l'étudier, le modifier et le redistribuer, à condition de publier sous la même
+licence le code source de toute version modifiée qu'il distribue. Le texte
+complet est dans le fichier [`LICENSE`](LICENSE).
+
+Copyright © 2026 Axel Besombes

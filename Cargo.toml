@@ -6,6 +6,8 @@ rust-version = "1.70"
 authors = ["Axel Besombes"]
 description = "Prime, un moteur d'échecs UCI écrit en Rust à partir de zéro"
 readme = "README.md"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/axl01mng/Prime"
 
 # Aucune dépendance : le moteur n'utilise que la bibliothèque standard.
 [dependencies]
