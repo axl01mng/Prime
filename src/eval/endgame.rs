@@ -87,31 +87,37 @@ pub fn scale_factor(board: &Board, strong: Color) -> i32 {
     SCALE_NORMAL
 }
 
+/// Vrai si le camp adverse de `strong` n'a plus que son roi et que `strong`
+/// peut le mater sans promotion : avec une dame, une tour, deux fous, ou un
+/// fou et un cavalier.
+pub fn can_mate_bare_king(board: &Board, strong: Color) -> bool {
+    if !bare_king(board, !strong) {
+        return false;
+    }
+    let count = |kind| board.colored_pieces(strong, kind).count_ones();
+    let bishops = count(PieceType::Bishop);
+    count(PieceType::Rook) + count(PieceType::Queen) > 0
+        || bishops >= 2
+        || (bishops == 1 && count(PieceType::Knight) > 0)
+}
+
 /// Bonus « mop-up » du camp `strong` quand le camp adverse n'a plus que son
 /// roi ; 0 sinon, ou quand `strong` n'a pas de quoi mater sans promotion.
 pub fn mop_up(board: &Board, strong: Color) -> Value {
+    if !can_mate_bare_king(board, strong) {
+        return 0;
+    }
     let weak = !strong;
-    if !bare_king(board, weak) {
-        return 0;
-    }
-    let count = |kind| board.colored_pieces(strong, kind).count_ones();
-    let knights = count(PieceType::Knight);
-    let bishops = count(PieceType::Bishop);
-    let heavy = count(PieceType::Rook) + count(PieceType::Queen);
-    // Il faut une dame, une tour, deux fous, ou un fou et un cavalier.
-    if heavy == 0 && bishops < 2 && (bishops == 0 || knights == 0) {
-        return 0;
-    }
-
     let weak_king = board.king_square(weak);
     let strong_king = board.king_square(strong);
     let mut push = center_distance(weak_king);
     // Fou et cavalier seuls : le mat n'est possible que dans un coin de la
     // couleur du fou ; on y pousse le roi, en partant du coin opposé.
-    let only_bishop_and_knight = heavy == 0
-        && bishops == 1
-        && knights == 1
-        && board.colored_pieces(strong, PieceType::Pawn) == 0;
+    let count = |kind| board.colored_pieces(strong, kind).count_ones();
+    let only_bishop_and_knight = count(PieceType::Rook) + count(PieceType::Queen) == 0
+        && count(PieceType::Bishop) == 1
+        && count(PieceType::Knight) == 1
+        && count(PieceType::Pawn) == 0;
     if only_bishop_and_knight {
         let corners = if board.colored_pieces(strong, PieceType::Bishop) & LIGHT_SQUARES != 0 {
             Square::A8.bb() | Square::H1.bb()
@@ -263,6 +269,32 @@ mod tests {
         );
         assert!(mop_up(&board("8/8/3k4/8/8/8/8/2B1KB2 w - - 0 1"), Color::White) > 0);
         assert!(mop_up(&board("8/8/3k4/8/8/8/8/R3K3 w - - 0 1"), Color::White) > 0);
+    }
+
+    #[test]
+    fn mating_material_against_a_bare_king() {
+        let cases = [
+            ("8/8/3k4/8/8/8/8/3NK3 w - - 0 1", false),
+            ("8/8/3k4/8/8/8/8/1N2K1N1 w - - 0 1", false),
+            ("8/8/3k4/8/8/8/8/3BK3 w - - 0 1", false),
+            // Un pion ne mate qu'après sa promotion.
+            ("8/8/3k4/8/8/8/4P3/4K3 w - - 0 1", false),
+            ("8/8/3k4/8/8/8/8/2B1KB2 w - - 0 1", true),
+            ("8/8/3k4/8/8/8/8/2N1KB2 w - - 0 1", true),
+            ("8/8/3k4/8/8/8/8/R3K3 w - - 0 1", true),
+            ("8/8/3k4/8/8/8/8/4KQ2 w - - 0 1", true),
+            // Le roi noir n'est pas seul.
+            ("8/8/3k4/3p4/8/8/8/R3K3 w - - 0 1", false),
+        ];
+        for (fen, expected) in cases {
+            let position = board(fen);
+            assert_eq!(
+                can_mate_bare_king(&position, Color::White),
+                expected,
+                "{fen}"
+            );
+            assert!(!can_mate_bare_king(&position, Color::Black), "{fen}");
+        }
     }
 
     #[test]

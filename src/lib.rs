@@ -2,7 +2,7 @@
 //!
 //! Moteur d'échecs UCI écrit en Rust, sans dépendance externe.
 //!
-//! Organisation du code (v0.7) :
+//! Organisation du code (v0.9) :
 //!
 //! | module       | rôle                                                       |
 //! |--------------|------------------------------------------------------------|
@@ -15,10 +15,12 @@
 //! | [`movegen`]  | génération des coups légaux                                |
 //! | [`perft`]    | perft, « divide » et positions de référence                |
 //! | [`eval`]     | évaluation : matériel, tables de position, structure de pions et pions passés, mobilité, paire de fous et tours sur colonne ouverte, sécurité du roi, finales |
+//! | [`nnue`]     | réseau de neurones : évaluation incrémentale en entiers, données d'entraînement ([`nnue::data`]), génération par parties contre soi-même ([`nnue::datagen`]), entraînement ([`nnue::train`]) |
 //! | [`search`]   | approfondissement itératif, alpha-bêta à fenêtre nulle, coup nul, réduction des coups tardifs, quiescence ; table de transposition ([`search::tt`]) et ordre des coups, killers et historique ([`search::ordering`]) |
 //! | [`timeman`]  | gestion du temps : budget de chaque coup                   |
 //! | [`uci`]      | protocole UCI, recherche dans un fil d'exécution à part    |
 //! | [`openings`] | positions d'ouverture équilibrées pour les tournois        |
+//! | [`rng`]      | générateur pseudo-aléatoire reproductible                  |
 
 pub mod attacks;
 pub mod bitboard;
@@ -26,8 +28,10 @@ pub mod board;
 pub mod eval;
 pub mod movegen;
 pub mod moves;
+pub mod nnue;
 pub mod openings;
 pub mod perft;
+pub mod rng;
 pub mod search;
 pub mod timeman;
 pub mod types;
@@ -43,11 +47,12 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Auteur du moteur (champ `authors` de `Cargo.toml`).
 pub const ENGINE_AUTHOR: &str = env!("CARGO_PKG_AUTHORS");
 
-/// Initialise les tables globales du moteur.
+/// Initialise les tables globales du moteur et lit le réseau intégré.
 ///
-/// Facultatif : les tables sont sinon construites à leur première utilisation.
-/// L'appeler au démarrage évite de compter cette construction dans une mesure
-/// de temps.
+/// Facultatif : les tables et le réseau sont sinon préparés à leur première
+/// utilisation. L'appeler au démarrage évite de compter cette préparation dans
+/// une mesure de temps.
 pub fn init() {
     attacks::init();
+    nnue::network();
 }

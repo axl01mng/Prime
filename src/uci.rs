@@ -27,7 +27,9 @@
 //! - `Threads` : nombre de fils de recherche (voir la recherche parallèle
 //!   dans [`crate::search`]) ;
 //! - `Move Overhead` : le temps (en millisecondes) réservé à chaque coup pour
-//!   la latence entre le moteur et l'interface.
+//!   la latence entre le moteur et l'interface ;
+//! - `Use NNUE` : évaluation par le réseau intégré (par défaut), ou par
+//!   l'évaluation classique.
 
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,7 +39,7 @@ use std::time::Duration;
 
 use crate::board::Board;
 use crate::search::tt::{DEFAULT_HASH_MB, MAX_HASH_MB};
-use crate::search::{Limits, SearchResult, Searcher, MAX_DEPTH, MAX_THREADS};
+use crate::search::{Evaluator, Limits, SearchResult, Searcher, MAX_DEPTH, MAX_THREADS};
 use crate::timeman::{clock_budget, movetime_budget};
 use crate::types::Color;
 use crate::{ENGINE_AUTHOR, ENGINE_NAME, ENGINE_VERSION};
@@ -193,6 +195,8 @@ pub struct UciEngine<W: Write + Send + 'static> {
     clear_hash_pending: bool,
     /// Nombre de fils de recherche demandé (option `Threads`).
     threads: usize,
+    /// Évaluation par le réseau (option `Use NNUE`).
+    use_nnue: bool,
     /// Moteur de recherche au repos ; pendant une recherche, il est prêté au
     /// fil de recherche, qui le rend en se terminant.
     searcher: Option<Searcher>,
@@ -212,6 +216,7 @@ impl<W: Write + Send + 'static> UciEngine<W> {
             applied_hash_mb: DEFAULT_HASH_MB,
             clear_hash_pending: false,
             threads: 1,
+            use_nnue: true,
             stop: searcher.stop_flag(),
             searcher: Some(searcher),
             search: None,
@@ -276,6 +281,7 @@ impl<W: Write + Send + 'static> UciEngine<W> {
         self.send(&format!(
             "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD} min 0 max {MAX_MOVE_OVERHEAD}"
         ));
+        self.send("option name Use NNUE type check default true");
         self.send("uciok");
     }
 
@@ -322,19 +328,35 @@ impl<W: Write + Send + 'static> UciEngine<W> {
                     "info string invalid value for Threads (1 to {MAX_THREADS})"
                 )),
             }
+        } else if name.eq_ignore_ascii_case("Use NNUE") {
+            match value.map(str::to_ascii_lowercase).as_deref() {
+                Some("true") => self.use_nnue = true,
+                Some("false") => self.use_nnue = false,
+                _ => {
+                    self.send("info string invalid value for Use NNUE (true or false)");
+                    return;
+                }
+            }
+            self.apply_pending_options();
         } else {
             self.send(&format!("info string unknown option: {name}"));
         }
     }
 
     /// Applique au moteur de recherche les options de la table de
-    /// transposition et le nombre de fils. Pendant une recherche (ce que la
-    /// norme UCI ne prévoit pas), elles attendent qu'elle se termine.
+    /// transposition, le nombre de fils et l'évaluation. Pendant une
+    /// recherche (ce que la norme UCI ne prévoit pas), elles attendent
+    /// qu'elle se termine.
     fn apply_pending_options(&mut self) {
         let Some(searcher) = self.searcher.as_mut() else {
             return;
         };
         searcher.set_threads(self.threads);
+        searcher.set_evaluator(if self.use_nnue {
+            Evaluator::embedded()
+        } else {
+            Evaluator::Classic
+        });
         let mut error = None;
         if self.hash_mb != self.applied_hash_mb {
             match searcher.resize_hash(self.hash_mb) {
@@ -600,6 +622,7 @@ mod tests {
                 "option name Clear Hash type button".to_string(),
                 "option name Threads type spin default 1 min 1 max 256".to_string(),
                 "option name Move Overhead type spin default 30 min 0 max 5000".to_string(),
+                "option name Use NNUE type check default true".to_string(),
                 "uciok".to_string(),
             ]
         );
@@ -895,6 +918,43 @@ mod tests {
         assert!(engine.searcher.is_none());
         engine.handle("stop");
         assert_eq!(threads(&engine), 3);
+    }
+
+    fn uses_nnue(engine: &UciEngine<Output>) -> bool {
+        matches!(
+            engine.searcher.as_ref().unwrap().evaluator(),
+            Evaluator::Network(_)
+        )
+    }
+
+    #[test]
+    fn setoption_use_nnue() {
+        let (mut engine, output) = engine();
+        assert!(uses_nnue(&engine));
+        engine.handle("setoption name Use NNUE value false");
+        assert!(!uses_nnue(&engine));
+        engine.handle("setoption name use nnue value TRUE");
+        assert!(uses_nnue(&engine));
+        assert!(output.text().is_empty());
+        engine.handle("setoption name Use NNUE value maybe");
+        engine.handle("setoption name Use NNUE");
+        assert_eq!(
+            output.lines(),
+            vec!["info string invalid value for Use NNUE (true or false)"; 2]
+        );
+        assert!(uses_nnue(&engine));
+
+        // Pendant une recherche, le changement attend qu'elle se termine.
+        engine.handle("go infinite");
+        engine.handle("setoption name Use NNUE value false");
+        assert!(engine.searcher.is_none());
+        engine.handle("stop");
+        assert!(!uses_nnue(&engine));
+        // L'évaluation classique cherche et donne son coup.
+        output.clear();
+        engine.handle("go depth 4");
+        engine.finish();
+        assert!(output.lines().last().unwrap().starts_with("bestmove "));
     }
 
     #[test]

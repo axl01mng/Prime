@@ -3,19 +3,30 @@
 //! Sans argument (ou avec `uci`), le moteur dialogue en UCI sur l'entrée et la
 //! sortie standard. Les autres commandes servent au développement : recherche
 //! et évaluation d'une position, perft détaillé (« divide »), suite de
-//! positions de référence, benchmark et positions d'ouverture pour les
-//! tournois.
+//! positions de référence, benchmark, positions d'ouverture pour les tournois,
+//! génération des données d'entraînement et entraînement du réseau.
 
+use std::collections::HashMap;
 use std::env;
+use std::fs;
 use std::io::{IsTerminal, Write};
+use std::path::Path;
 use std::process::ExitCode;
+use std::str::FromStr;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use prime::board::Board;
-use prime::eval::{evaluate, evaluate_detailed, Score, MAX_PHASE, SCALE_NORMAL};
+use prime::eval::{
+    evaluate, evaluate_detailed, with_endgame_knowledge, Score, MAX_PHASE, SCALE_NORMAL,
+};
+use prime::nnue::data::{read_records, Outcome};
+use prime::nnue::datagen::{self, DatagenReport, DatagenSettings};
+use prime::nnue::train::{self, EpochReport, TrainSettings};
+use prime::nnue::{self, HIDDEN};
 use prime::openings::{OpeningSettings, Openings};
 use prime::perft::{divide, perft, REFERENCE_POSITIONS};
-use prime::search::{Limits, Searcher, UciScore, MAX_DEPTH, MAX_THREADS};
+use prime::search::{Evaluator, Limits, Searcher, UciScore, MAX_DEPTH, MAX_THREADS};
 use prime::{uci, ENGINE_NAME, ENGINE_VERSION};
 
 const USAGE: &str = "\
@@ -24,7 +35,7 @@ Usage:
   prime search <depth> [<fen> | startpos] [moves <move>...]
                                search the position to a fixed depth (alpha-beta)
   prime eval [<fen> | startpos] [moves <move>...]
-                               static evaluation of the position, term by term
+                               static evaluation: classic terms, then the network
   prime perft <depth> [<fen> | startpos] [moves <move>...]
                                perft with the node count of each move (divide)
   prime perft-suite            check the Chess Programming Wiki reference positions
@@ -32,12 +43,19 @@ Usage:
                                speed benchmarks (both by default, one thread)
   prime openings <count> [<seed>]
                                balanced opening positions (EPD) for tournaments
+  prime datagen <positions> <file> [--threads <n>] [--nodes <n>] [--seed <n>] [--classic]
+                               training positions from games of Prime against itself
+  prime train <data> <network> [--epochs <n>] [--batch <n>] [--lr <x>] [--wdl <x>]
+              [--threads <n>] [--seed <n>]
+                               train a network on generated positions
   prime help                   show this help
   prime version                show the version
 
 Examples:
   prime search 5 startpos moves e2e4 e7e5
-  prime perft 4 \"r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1\" moves e1g1";
+  prime perft 4 \"r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1\" moves e1g1
+  prime datagen 10000000 data/selfplay.bin --classic
+  prime train data/selfplay.bin nets/prime.nnue --epochs 30";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -56,6 +74,8 @@ fn main() -> ExitCode {
         Some("perft-suite") => cmd_perft_suite(),
         Some("bench") => cmd_bench(rest),
         Some("openings") => cmd_openings(rest),
+        Some("datagen") => cmd_datagen(rest),
+        Some("train") => cmd_train(rest),
         Some("help" | "--help" | "-h") => {
             println!("{ENGINE_NAME} {ENGINE_VERSION}\n\n{USAGE}");
             ExitCode::SUCCESS
@@ -143,6 +163,13 @@ fn cmd_eval(args: &[String]) -> ExitCode {
     println!("Mop-up:                {:+}", detail.mop_up);
     println!("Evaluation (white):    {:+} cp", detail.value);
     println!("Evaluation (to move):  {:+} cp", evaluate(&board));
+    println!();
+    let network = nnue::evaluate(&board);
+    println!("Network (to move):     {network:+} cp");
+    println!(
+        "Network + endgame:     {:+} cp",
+        with_endgame_knowledge(&board, || network)
+    );
     ExitCode::SUCCESS
 }
 
@@ -464,6 +491,271 @@ fn cmd_openings(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// Options `--<nom> <valeur>` (noms de `valued`) et drapeaux `--<nom>` (noms
+/// de `switches`) placés après les arguments obligatoires d'une commande.
+/// Un drapeau a pour valeur la chaîne vide.
+fn parse_options<'a>(
+    args: &'a [String],
+    valued: &[&str],
+    switches: &[&str],
+) -> Result<HashMap<&'a str, &'a str>, String> {
+    let mut options = HashMap::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let name = arg
+            .strip_prefix("--")
+            .ok_or_else(|| format!("unexpected argument '{arg}'"))?;
+        if switches.contains(&name) {
+            options.insert(name, "");
+        } else if valued.contains(&name) {
+            let value = args
+                .next()
+                .ok_or_else(|| format!("missing value after '--{name}'"))?;
+            options.insert(name, value.as_str());
+        } else {
+            return Err(format!("unknown option '--{name}'"));
+        }
+    }
+    Ok(options)
+}
+
+/// Valeur de l'option `--<name>`, ou `default` si elle est absente.
+fn option<T: FromStr>(options: &HashMap<&str, &str>, name: &str, default: T) -> Result<T, String> {
+    match options.get(name) {
+        None => Ok(default),
+        Some(text) => text
+            .parse()
+            .map_err(|_| format!("invalid value '{text}' for '--{name}'")),
+    }
+}
+
+/// Nombre de fils par défaut des commandes `datagen` et `train` : un par
+/// cœur logique.
+fn default_threads() -> usize {
+    thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// Durée lisible, par exemple « 1 h 05 min » ou « 42 s ».
+fn format_duration(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    match seconds {
+        0..=59 => format!("{seconds} s"),
+        60..=3599 => format!("{} min {:02} s", seconds / 60, seconds % 60),
+        _ => format!("{} h {:02} min", seconds / 3600, seconds % 3600 / 60),
+    }
+}
+
+/// `prime datagen <positions> <file> [options]` : positions d'entraînement
+/// tirées de parties de Prime contre lui-même (voir `prime::nnue::datagen`).
+/// L'avancement s'affiche sur la sortie d'erreur, le bilan sur la sortie
+/// standard.
+fn cmd_datagen(args: &[String]) -> ExitCode {
+    const USAGE: &str = "usage: prime datagen <positions> <file> [--threads <n>] [--nodes <n>] [--seed <n>] [--classic]";
+    let positions = args.first().and_then(|arg| arg.parse::<u64>().ok());
+    let (Some(positions), Some(path)) = (positions, args.get(1)) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let settings = parse_options(&args[2..], &["threads", "nodes", "seed"], &["classic"]).and_then(
+        |options| {
+            let settings = DatagenSettings {
+                positions,
+                threads: option(&options, "threads", default_threads())?,
+                nodes: option(&options, "nodes", DatagenSettings::default().nodes)?,
+                seed: option(&options, "seed", 0)?,
+                evaluator: if options.contains_key("classic") {
+                    Evaluator::Classic
+                } else {
+                    Evaluator::embedded()
+                },
+                ..DatagenSettings::default()
+            };
+            if !(1..=MAX_THREADS).contains(&settings.threads) || settings.nodes == 0 {
+                return Err(format!(
+                    "expected 1 to {MAX_THREADS} threads and at least one node"
+                ));
+            }
+            Ok(settings)
+        },
+    );
+    let settings = match settings {
+        Ok(settings) => settings,
+        Err(err) => {
+            eprintln!("error: {err}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    prime::init();
+
+    let evaluation = match settings.evaluator {
+        Evaluator::Classic => "classic",
+        Evaluator::Network(_) => "network",
+    };
+    eprintln!(
+        "{positions} positions, {} threads, {} nodes per move, {evaluation} evaluation, seed {}",
+        settings.threads, settings.nodes, settings.seed
+    );
+    let result = datagen::generate(&settings, Path::new(path), |report| {
+        eprintln!("{}", datagen_progress(report, positions));
+    });
+    match result {
+        Ok(report) => {
+            println!("{}", datagen_progress(&report, positions));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {path}: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Bilan d'une génération : positions, parties et leurs résultats, vitesse,
+/// et temps restant si elle n'est pas finie.
+fn datagen_progress(report: &DatagenReport, target: u64) -> String {
+    let seconds = report.elapsed.as_secs_f64().max(1e-9);
+    let rate = report.positions as f64 / seconds;
+    let percent = |count: u64| 100.0 * count as f64 / report.games.max(1) as f64;
+    let mut line = format!(
+        "{}/{target} positions, {} games (white {:.0} %, draws {:.0} %, black {:.0} %), \
+         {rate:.0} positions/s, {}",
+        report.positions,
+        report.games,
+        percent(report.white_wins),
+        percent(report.draws),
+        percent(report.black_wins),
+        format_duration(report.elapsed)
+    );
+    if report.positions < target && rate > 0.0 {
+        let left = (target - report.positions) as f64 / rate;
+        line += &format!(", {} left", format_duration(Duration::from_secs_f64(left)));
+    }
+    line
+}
+
+/// `prime train <data> <network> [options]` : entraîne un réseau sur des
+/// positions générées par `prime datagen`. Le réseau quantifié est enregistré
+/// à la fin de chaque époque : un entraînement interrompu garde son dernier
+/// réseau.
+fn cmd_train(args: &[String]) -> ExitCode {
+    const USAGE: &str = "usage: prime train <data> <network> [--epochs <n>] [--batch <n>] [--lr <x>] [--wdl <x>] [--threads <n>] [--seed <n>]";
+    let (Some(data), Some(output)) = (args.first(), args.get(1)) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let defaults = TrainSettings::default();
+    let settings = parse_options(
+        &args[2..],
+        &["epochs", "batch", "lr", "wdl", "threads", "seed"],
+        &[],
+    )
+    .and_then(|options| {
+        let settings = TrainSettings {
+            hidden: HIDDEN,
+            epochs: option(&options, "epochs", defaults.epochs)?,
+            batch_size: option(&options, "batch", defaults.batch_size)?,
+            lr: option(&options, "lr", defaults.lr)?,
+            wdl: option(&options, "wdl", defaults.wdl)?,
+            threads: option(&options, "threads", default_threads())?,
+            seed: option(&options, "seed", defaults.seed)?,
+        };
+        let valid = settings.epochs >= 1
+            && settings.batch_size >= 1
+            && settings.lr > 0.0
+            && (0.0..=1.0).contains(&settings.wdl)
+            && (1..=MAX_THREADS).contains(&settings.threads);
+        if !valid {
+            return Err(
+                "expected epochs, batch and lr above zero, wdl between 0 and 1, \
+                        and 1 to 256 threads"
+                    .to_string(),
+            );
+        }
+        Ok(settings)
+    });
+    let settings = match settings {
+        Ok(settings) => settings,
+        Err(err) => {
+            eprintln!("error: {err}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let records = match read_records(Path::new(data)) {
+        Ok(records) if !records.is_empty() => records,
+        Ok(_) => {
+            eprintln!("error: {data}: no training position");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("error: {data}: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let count = |outcome| records.iter().filter(|r| r.outcome() == outcome).count();
+    let percent = |n: usize| 100.0 * n as f64 / records.len() as f64;
+    println!(
+        "{} positions (white wins {:.0} %, draws {:.0} %, black wins {:.0} %)",
+        records.len(),
+        percent(count(Outcome::WhiteWins)),
+        percent(count(Outcome::Draw)),
+        percent(count(Outcome::BlackWins))
+    );
+    println!(
+        "{} epochs, batches of {}, learning rate {}, result weight {}, {} threads, seed {}",
+        settings.epochs,
+        settings.batch_size,
+        settings.lr,
+        settings.wdl,
+        settings.threads,
+        settings.seed
+    );
+
+    // Le réseau pourra-t-il être enregistré ? Mieux vaut le savoir avant
+    // l'entraînement (le fichier n'est pas modifié).
+    if let Err(err) = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(output)
+    {
+        eprintln!("error: {output}: {err}");
+        return ExitCode::FAILURE;
+    }
+    let mut save_error = None;
+    train::train(records, &settings, |net, report| {
+        println!("{}", epoch_line(report, settings.epochs));
+        let saved = net
+            .quantize()
+            .map_err(|err| err.to_string())
+            .and_then(|quantized| {
+                fs::write(output, quantized.to_bytes()).map_err(|err| err.to_string())
+            });
+        if let Err(err) = saved {
+            eprintln!("error: {output}: {err}");
+            save_error = Some(err);
+        }
+    });
+    if save_error.is_some() {
+        return ExitCode::FAILURE;
+    }
+    println!("Network saved to {output}");
+    ExitCode::SUCCESS
+}
+
+/// Bilan d'une époque d'entraînement.
+fn epoch_line(report: &EpochReport, epochs: u32) -> String {
+    let validation = report
+        .validation_loss
+        .map_or_else(|| "-".to_string(), |loss| format!("{loss:.6}"));
+    format!(
+        "epoch {:>3}/{epochs}  train loss {:.6}  validation loss {validation}  lr {:.2e}  {}",
+        report.epoch,
+        report.train_loss,
+        report.lr,
+        format_duration(report.elapsed)
+    )
 }
 
 /// Vitesse lisible, par exemple « 152.3 Mnps ».

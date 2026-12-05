@@ -16,7 +16,8 @@
 //! saut brutal qu'impose un critère « finale / pas finale ». Le module
 //! `endgame` corrige enfin le résultat dans certaines finales : il le réduit
 //! quand le camp qui mène ne peut pas gagner, ou difficilement, et il guide le
-//! mat d'un roi seul.
+//! mat d'un roi seul. Ces corrections s'appliquent aussi à l'évaluation par le
+//! réseau de neurones ([`with_endgame_knowledge`]).
 //!
 //! Les valeurs des termes ajoutés en v0.6 sont choisies à la main, sans
 //! réglage automatique.
@@ -27,6 +28,7 @@ mod pawns;
 mod pieces;
 mod psqt;
 
+use std::cmp::Ordering;
 use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
 use crate::bitboard::{squares, Bitboard};
@@ -251,6 +253,27 @@ pub fn evaluate(board: &Board) -> Value {
     }
 }
 
+/// Applique les connaissances de finale du module `endgame` à une évaluation
+/// venue d'ailleurs (le réseau de neurones), du point de vue du camp au trait,
+/// que calcule `value`. Comme la somme des termes classiques, elle est
+/// multipliée par le facteur d'échelle du camp qui mène : 0 quand il ne peut
+/// pas gagner. Contre un roi seul que l'autre camp peut mater, l'évaluation
+/// classique, qui sait conduire le mat, la remplace : `value` n'est alors pas
+/// appelée.
+pub fn with_endgame_knowledge(board: &Board, value: impl FnOnce() -> Value) -> Value {
+    let us = board.side_to_move();
+    if endgame::can_mate_bare_king(board, us) || endgame::can_mate_bare_king(board, !us) {
+        return evaluate(board);
+    }
+    let value = value();
+    let scale = match value.cmp(&0) {
+        Ordering::Greater => endgame::scale_factor(board, us),
+        Ordering::Less => endgame::scale_factor(board, !us),
+        Ordering::Equal => SCALE_NORMAL,
+    };
+    value * scale / SCALE_NORMAL
+}
+
 // ---------------------------------------------------------------------------
 // Outils communs aux termes
 // ---------------------------------------------------------------------------
@@ -452,6 +475,49 @@ mod tests {
         let central = "4k3/pp6/8/8/4K3/8/PP6/8 w - - 0 40";
         let corner = "4k3/pp6/8/8/8/8/PP6/7K w - - 0 40";
         assert!(eval_fen(central) > eval_fen(corner) + 50);
+    }
+
+    #[test]
+    fn endgame_knowledge_completes_another_evaluation() {
+        // Hors des finales particulières, la valeur passe telle quelle.
+        assert_eq!(with_endgame_knowledge(&Board::startpos(), || 24), 24);
+        assert_eq!(with_endgame_knowledge(&Board::startpos(), || -24), -24);
+        // Roi et cavalier contre roi : nulle, quel que soit le camp avantagé.
+        let knight = board("8/8/4k3/8/8/3K4/8/6N1 w - - 0 1");
+        assert_eq!(with_endgame_knowledge(&knight, || 364), 0);
+        assert_eq!(with_endgame_knowledge(&knight, || -364), 0);
+        // Fous de couleurs opposées : moitié moins.
+        let bishops = board("4k3/5p2/8/3b4/8/2B5/5PP1/6K1 w - - 0 40");
+        assert_eq!(with_endgame_knowledge(&bishops, || 142), 71);
+        // Un roi seul contre de quoi le mater : l'évaluation classique, quel
+        // que soit le camp au trait.
+        for fen in [
+            "k7/8/8/8/8/8/8/2N1KB2 b - - 0 1",
+            "8/8/8/4k3/8/8/8/2N1KB2 w - - 0 1",
+            "8/8/8/3k4/8/8/7Q/4K3 b - - 0 1",
+            "8/8/8/4K3/8/8/8/r3k3 w - - 0 1",
+        ] {
+            let position = board(fen);
+            // Le réseau n'est même pas consulté.
+            let value = with_endgame_knowledge(&position, || unreachable!("{fen}"));
+            assert_eq!(value, evaluate(&position));
+        }
+
+        // La position symétrique est corrigée de la même façon.
+        let fens = crate::perft::REFERENCE_POSITIONS
+            .iter()
+            .map(|position| position.fen)
+            .chain(POSITIONS);
+        for fen in fens {
+            let mirrored = mirror_fen(fen);
+            for value in [-500, -1, 0, 1, 500] {
+                assert_eq!(
+                    with_endgame_knowledge(&board(fen), || value),
+                    with_endgame_knowledge(&board(&mirrored), || value),
+                    "{fen} / {mirrored}, {value}"
+                );
+            }
+        }
     }
 
     #[test]

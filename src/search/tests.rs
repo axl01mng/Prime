@@ -15,18 +15,40 @@ fn play(board: &mut Board, moves: &str) {
 }
 
 fn search(fen: &str, depth: u32) -> SearchResult {
-    Searcher::new().search(&mut board(fen), depth)
+    classic().search(&mut board(fen), depth)
+}
+
+/// Moteur de recherche à l'évaluation classique. Les tests qui supposent une
+/// évaluation sensée (matériel, pions) ne dépendent ainsi pas du réseau
+/// intégré, qui change à chaque entraînement.
+fn classic() -> Searcher {
+    let mut searcher = Searcher::new();
+    searcher.set_evaluator(Evaluator::Classic);
+    searcher
+}
+
+/// Les évaluations avec lesquelles vérifier les propriétés de la recherche :
+/// la classique, et un réseau aux poids tirés au hasard. Avec le réseau, la
+/// recherche met à jour ses accumulateurs à chaque coup ; ses scores doivent
+/// être ceux d'une évaluation entièrement recalculée.
+fn evaluators() -> [Evaluator; 2] {
+    static RANDOM_NETWORK: OnceLock<Network> = OnceLock::new();
+    let net = RANDOM_NETWORK.get_or_init(|| Network::random(11));
+    [Evaluator::Classic, Evaluator::Network(net)]
 }
 
 /// Recherche exacte : sans coup nul ni réduction des coups tardifs, et sans
 /// table de transposition si `mb` vaut 0. Son score est celui du minimax.
-fn exact_searcher(mb: usize) -> Searcher {
-    pruning(mb, false, false)
+fn exact_searcher(mb: usize, evaluator: Evaluator) -> Searcher {
+    let mut searcher = pruning(mb, false, false);
+    searcher.set_evaluator(evaluator);
+    searcher
 }
 
 /// Recherche avec une table de `mb` Mo, et les élagages sélectifs choisis.
 fn pruning(mb: usize, null_move: bool, reductions: bool) -> Searcher {
     let mut searcher = Searcher::with_hash_mb(mb);
+    searcher.set_evaluator(Evaluator::Classic);
     searcher.null_move_pruning = null_move;
     searcher.late_move_reductions = reductions;
     searcher
@@ -41,7 +63,7 @@ fn best_move(result: &SearchResult) -> String {
 
 /// Règles communes à tous les nœuds de la référence : répétition, 50 coups,
 /// mat et pat. `None` si la position doit être cherchée.
-fn reference_rules(board: &Board, ply: usize) -> Option<Value> {
+fn reference_rules(board: &Board, ply: usize, evaluator: Evaluator) -> Option<Value> {
     if ply > 0 && board.is_repetition() {
         return Some(DRAW);
     }
@@ -57,25 +79,32 @@ fn reference_rules(board: &Board, ply: usize) -> Option<Value> {
         return Some(DRAW);
     }
     if ply >= MAX_PLY - 1 {
-        return Some(evaluate(board));
+        return Some(evaluator.evaluate(board));
     }
     None
 }
 
 /// Référence sans élagage : négamax complet jusqu'à `depth`, puis quiescence
-/// complète. Compte les nœuds visités dans `nodes`.
-fn minimax(board: &mut Board, depth: u32, ply: usize, nodes: &mut u64) -> Value {
+/// complète, avec l'évaluation `evaluator` entièrement recalculée à chaque
+/// feuille. Compte les nœuds visités dans `nodes`.
+fn minimax(
+    board: &mut Board,
+    depth: u32,
+    ply: usize,
+    nodes: &mut u64,
+    evaluator: Evaluator,
+) -> Value {
     if depth == 0 {
-        return quiescence_minimax(board, ply, nodes);
+        return quiescence_minimax(board, ply, nodes, evaluator);
     }
     *nodes += 1;
-    if let Some(score) = reference_rules(board, ply) {
+    if let Some(score) = reference_rules(board, ply, evaluator) {
         return score;
     }
     let mut best = -INFINITY;
     for &mv in board.legal_moves().iter() {
         board.make_move(mv);
-        best = best.max(-minimax(board, depth - 1, ply + 1, nodes));
+        best = best.max(-minimax(board, depth - 1, ply + 1, nodes, evaluator));
         board.unmake_move(mv);
     }
     best
@@ -83,17 +112,26 @@ fn minimax(board: &mut Board, depth: u32, ply: usize, nodes: &mut u64) -> Value 
 
 /// Quiescence sans élagage : toutes les suites de prises et de promotions en
 /// dame, le camp au trait pouvant toujours s'arrêter (sauf en échec).
-fn quiescence_minimax(board: &mut Board, ply: usize, nodes: &mut u64) -> Value {
+fn quiescence_minimax(
+    board: &mut Board,
+    ply: usize,
+    nodes: &mut u64,
+    evaluator: Evaluator,
+) -> Value {
     *nodes += 1;
-    if let Some(score) = reference_rules(board, ply) {
+    if let Some(score) = reference_rules(board, ply, evaluator) {
         return score;
     }
     let in_check = board.in_check();
-    let mut best = if in_check { -INFINITY } else { evaluate(board) };
+    let mut best = if in_check {
+        -INFINITY
+    } else {
+        evaluator.evaluate(board)
+    };
     for &mv in board.legal_moves().iter() {
         if in_check || ordering::is_tactical(mv) {
             board.make_move(mv);
-            best = best.max(-quiescence_minimax(board, ply + 1, nodes));
+            best = best.max(-quiescence_minimax(board, ply + 1, nodes, evaluator));
             board.unmake_move(mv);
         }
     }
@@ -121,18 +159,23 @@ fn alpha_beta_matches_minimax() {
     // Sans table de transposition ni élagage sélectif, l'alpha-bêta (fenêtres
     // nulles comprises) trouve exactement le score du minimax (quiescence
     // comprise), quel que soit l'ordre des coups.
-    for (fen, max_depth) in MINIMAX_POSITIONS {
-        let mut board = board(fen);
-        for depth in 1..=max_depth {
-            let expected = minimax(&mut board, depth, 0, &mut 0);
-            let result = exact_searcher(0).search(&mut board, depth);
-            assert_eq!(result.score, expected, "{fen} à la profondeur {depth}");
-            // Le coup choisi atteint bien ce score.
-            let mv = result.best_move.expect("un coup légal existe");
-            board.make_move(mv);
-            let score = -minimax(&mut board, depth - 1, 1, &mut 0);
-            board.unmake_move(mv);
-            assert_eq!(score, expected, "{fen} : {mv}");
+    for evaluator in evaluators() {
+        for (fen, max_depth) in MINIMAX_POSITIONS {
+            let mut board = board(fen);
+            for depth in 1..=max_depth {
+                let expected = minimax(&mut board, depth, 0, &mut 0, evaluator);
+                let result = exact_searcher(0, evaluator).search(&mut board, depth);
+                assert_eq!(
+                    result.score, expected,
+                    "{fen} à la profondeur {depth} ({evaluator:?})"
+                );
+                // Le coup choisi atteint bien ce score.
+                let mv = result.best_move.expect("un coup légal existe");
+                board.make_move(mv);
+                let score = -minimax(&mut board, depth - 1, 1, &mut 0, evaluator);
+                board.unmake_move(mv);
+                assert_eq!(score, expected, "{fen} : {mv} ({evaluator:?})");
+            }
         }
     }
 }
@@ -141,12 +184,16 @@ fn alpha_beta_matches_minimax() {
 fn pruning_and_ordering_cut_the_tree() {
     let mut board = board(REFERENCE_POSITIONS[2].fen); // position 3
     let mut minimax_nodes = 0;
-    minimax(&mut board, 4, 0, &mut minimax_nodes);
+    minimax(&mut board, 4, 0, &mut minimax_nodes, Evaluator::Classic);
     // Sans table de transposition : alpha-bêta, fenêtres nulles, tri des
     // coups et meilleur coup de l'itération précédente en premier à la racine.
-    let alpha_beta = exact_searcher(0).search(&mut board, 4).nodes;
+    let alpha_beta = exact_searcher(0, Evaluator::Classic)
+        .search(&mut board, 4)
+        .nodes;
     // Avec la table de transposition.
-    let full = exact_searcher(16).search(&mut board, 4).nodes;
+    let full = exact_searcher(16, Evaluator::Classic)
+        .search(&mut board, 4)
+        .nodes;
     assert!(
         alpha_beta * 10 < minimax_nodes,
         "{alpha_beta} contre {minimax_nodes}"
@@ -159,39 +206,62 @@ fn principal_variation_leads_to_the_score() {
     // La variante principale va jusqu'à une position calme, dont l'évaluation
     // statique est le score de la racine (au signe près, selon le camp au
     // trait). Avec ou sans table de transposition.
-    for (fen, depth) in [
-        (REFERENCE_POSITIONS[0].fen, 5),
-        (REFERENCE_POSITIONS[1].fen, 4),
-        (REFERENCE_POSITIONS[2].fen, 6),
-        (REFERENCE_POSITIONS[6].fen, 4),
-    ] {
-        for mb in [0, 16] {
-            let mut board = board(fen);
-            let result = Searcher::with_hash_mb(mb).search(&mut board, depth);
-            assert!(result.pv.len() >= depth as usize, "{fen} : {:?}", result.pv);
-            for &mv in &result.pv {
-                assert!(board.legal_moves().contains(&mv), "{mv} illégal");
-                board.make_move(mv);
+    for evaluator in evaluators() {
+        for (fen, depth) in [
+            (REFERENCE_POSITIONS[0].fen, 5),
+            (REFERENCE_POSITIONS[1].fen, 4),
+            (REFERENCE_POSITIONS[2].fen, 6),
+            (REFERENCE_POSITIONS[6].fen, 4),
+        ] {
+            for mb in [0, 16] {
+                let mut board = board(fen);
+                let mut searcher = Searcher::with_hash_mb(mb);
+                searcher.set_evaluator(evaluator);
+                let result = searcher.search(&mut board, depth);
+                assert!(result.pv.len() >= depth as usize, "{fen} : {:?}", result.pv);
+                for &mv in &result.pv {
+                    assert!(board.legal_moves().contains(&mv), "{mv} illégal");
+                    board.make_move(mv);
+                }
+                let leaf = evaluator.evaluate(&board);
+                let expected = if result.pv.len() % 2 == 0 {
+                    leaf
+                } else {
+                    -leaf
+                };
+                assert_eq!(
+                    result.score, expected,
+                    "{fen} (table de {mb} Mo, {evaluator:?})"
+                );
             }
-            let leaf = evaluate(&board);
-            let expected = if result.pv.len() % 2 == 0 {
-                leaf
-            } else {
-                -leaf
-            };
-            assert_eq!(result.score, expected, "{fen} (table de {mb} Mo)");
         }
     }
 }
 
 #[test]
 fn search_restores_the_board() {
-    for position in REFERENCE_POSITIONS {
-        let mut board = board(position.fen);
-        let before = board.clone();
-        Searcher::new().search(&mut board, 4);
-        assert_eq!(board, before, "{}", position.name);
+    for evaluator in evaluators() {
+        for position in REFERENCE_POSITIONS {
+            let mut board = board(position.fen);
+            let before = board.clone();
+            let mut searcher = Searcher::new();
+            searcher.set_evaluator(evaluator);
+            searcher.search(&mut board, 4);
+            assert_eq!(board, before, "{}", position.name);
+        }
     }
+}
+
+#[test]
+fn the_network_is_the_default_evaluator() {
+    assert!(matches!(Searcher::new().evaluator(), Evaluator::Network(_)));
+    assert!(matches!(classic().evaluator(), Evaluator::Classic));
+    // Avec le réseau intégré, la recherche va à son terme et rend un coup
+    // légal.
+    let mut board = Board::startpos();
+    let result = Searcher::new().search(&mut board, 6);
+    assert_eq!(result.depth, 6);
+    assert!(board.legal_moves().contains(&result.best_move.unwrap()));
 }
 
 #[test]
@@ -209,13 +279,13 @@ fn quiescence_resolves_exchanges() {
     // sur Cxe5, sans voir la reprise. Le score reste désormais modeste.
     let mut board = Board::startpos();
     play(&mut board, "e2e4 e7e5");
-    let result = Searcher::new().search(&mut board, 5);
+    let result = classic().search(&mut board, 5);
     assert!(result.score.abs() < 80, "{}", result.score);
 }
 
 #[test]
 fn the_transposition_table_remembers_previous_searches() {
-    let mut searcher = Searcher::new();
+    let mut searcher = classic();
     let first = searcher.search(&mut Board::startpos(), 6);
     let second = searcher.search(&mut Board::startpos(), 6);
     assert!(
@@ -388,12 +458,12 @@ fn the_losing_side_claims_a_repetition() {
     let start = "k7/8/8/8/8/8/q7/6NK b - - 0 1";
     let mut board = board(start);
     play(&mut board, "a2b2 g1f3 b2a2");
-    let result = Searcher::new().search(&mut board, 2);
+    let result = classic().search(&mut board, 2);
     assert_eq!(best_move(&result), "f3g1");
     assert_eq!(result.score, DRAW);
 
     // Sans cet historique, la même position est perdue.
-    let fresh = Searcher::new().search(&mut Board::from_fen(&board.to_fen()).unwrap(), 2);
+    let fresh = classic().search(&mut Board::from_fen(&board.to_fen()).unwrap(), 2);
     assert!(fresh.score < -500, "{}", fresh.score);
 }
 
@@ -425,7 +495,7 @@ fn uci_scores() {
 
 fn think(fen: &str, limits: &Limits) -> (SearchResult, Vec<SearchResult>) {
     let mut reports = Vec::new();
-    let result = Searcher::new().think(&mut board(fen), limits, |r| reports.push(r.clone()));
+    let result = classic().think(&mut board(fen), limits, |r| reports.push(r.clone()));
     (result, reports)
 }
 
@@ -442,7 +512,7 @@ fn think_reports_every_depth() {
     // Les nœuds s'additionnent d'une profondeur à l'autre.
     assert!(reports.windows(2).all(|pair| pair[0].nodes < pair[1].nodes));
     // Même résultat que `search` jusqu'à la même profondeur.
-    let alone = Searcher::new().search(&mut board(REFERENCE_POSITIONS[0].fen), 4);
+    let alone = classic().search(&mut board(REFERENCE_POSITIONS[0].fen), 4);
     assert_eq!((result.score, &result.pv), (alone.score, &alone.pv));
     assert_eq!(result.nodes, alone.nodes);
 }
@@ -499,7 +569,7 @@ fn think_stops_once_a_mate_is_established() {
 fn think_respects_the_node_limit() {
     // La profondeur 1 va toujours à son terme, même au-delà de la limite.
     let fen = REFERENCE_POSITIONS[1].fen;
-    let depth_1 = Searcher::new().search(&mut board(fen), 1).nodes;
+    let depth_1 = classic().search(&mut board(fen), 1).nodes;
     for limit in [1_000, 50_000, 500_000] {
         let limits = Limits {
             nodes: Some(limit),
@@ -515,6 +585,33 @@ fn think_respects_the_node_limit() {
             assert_eq!(result.depth, 1);
         }
         assert!(result.best_move.is_some());
+    }
+}
+
+#[test]
+fn the_node_limit_is_never_exceeded() {
+    // L'arrêt peut tomber au milieu d'une recherche réduite ou en fenêtre
+    // nulle : elle ne doit alors pas être reprise. Beaucoup de limites
+    // voisines, pour tomber sur ces moments.
+    for evaluator in evaluators() {
+        for position in &REFERENCE_POSITIONS[..2] {
+            let mut searcher = Searcher::new();
+            searcher.set_evaluator(evaluator);
+            let depth_1 = searcher.search(&mut board(position.fen), 1).nodes;
+            for limit in (2_000..2_200).filter(|&limit| limit > depth_1) {
+                let limits = Limits {
+                    nodes: Some(limit),
+                    ..Limits::default()
+                };
+                let result = searcher.think(&mut board(position.fen), &limits, |_| {});
+                assert!(
+                    result.nodes <= limit,
+                    "{evaluator:?}, {}: {} > {limit}",
+                    position.fen,
+                    result.nodes
+                );
+            }
+        }
     }
 }
 
@@ -545,7 +642,7 @@ fn think_respects_the_time_limits() {
 
 #[test]
 fn think_obeys_the_stop_flag() {
-    let mut searcher = Searcher::new();
+    let mut searcher = classic();
     searcher.stop_flag().store(true, Ordering::SeqCst);
     let result = searcher.think(&mut Board::startpos(), &Limits::default(), |_| {});
     // L'arrêt était demandé d'avance : la profondeur 1 est tout de même
@@ -581,7 +678,7 @@ fn think_restricts_the_root_moves() {
         search_moves: vec![a3],
         ..Limits::default()
     };
-    let result = Searcher::new().think(&mut board, &limits, |_| {});
+    let result = classic().think(&mut board, &limits, |_| {});
     assert_eq!(result.best_move, Some(a3));
     // Aucun coup légal dans la liste : tous les coups sont examinés, comme
     // sans restriction.
@@ -590,8 +687,8 @@ fn think_restricts_the_root_moves() {
         search_moves: vec![Move::NULL],
         ..Limits::default()
     };
-    let result = Searcher::new().think(&mut board, &limits, |_| {});
-    let unrestricted = Searcher::new().search(&mut board, 3);
+    let result = classic().think(&mut board, &limits, |_| {});
+    let unrestricted = classic().search(&mut board, 3);
     assert_eq!(without_time(&result), without_time(&unrestricted));
     assert_ne!(result.best_move, Some(a3));
 }
@@ -624,7 +721,7 @@ fn without_time(result: &SearchResult) -> SearchResult {
 
 /// Moteur de recherche à `threads` fils.
 fn parallel(threads: usize) -> Searcher {
-    let mut searcher = Searcher::new();
+    let mut searcher = classic();
     searcher.set_threads(threads);
     searcher
 }
@@ -668,19 +765,23 @@ fn several_threads_find_the_mates() {
 
 #[test]
 fn several_threads_restore_the_board_and_give_a_legal_line() {
-    for position in REFERENCE_POSITIONS {
-        let mut board = board(position.fen);
-        let before = board.clone();
-        let result = parallel(4).search(&mut board, 6);
-        assert_eq!(board, before, "{}", position.name);
-        assert_eq!(result.depth, 6, "{}", position.name);
-        // La variante principale est celle du fil principal : une suite de
-        // coups légaux, qui commence par le coup choisi.
-        assert_eq!(result.pv.first().copied(), result.best_move);
-        let mut line = board.clone();
-        for &mv in &result.pv {
-            assert!(line.legal_moves().contains(&mv), "{}", position.name);
-            line.make_move(mv);
+    for evaluator in evaluators() {
+        for position in REFERENCE_POSITIONS {
+            let mut board = board(position.fen);
+            let before = board.clone();
+            let mut searcher = parallel(4);
+            searcher.set_evaluator(evaluator);
+            let result = searcher.search(&mut board, 6);
+            assert_eq!(board, before, "{}", position.name);
+            assert_eq!(result.depth, 6, "{}", position.name);
+            // La variante principale est celle du fil principal : une suite
+            // de coups légaux, qui commence par le coup choisi.
+            assert_eq!(result.pv.first().copied(), result.best_move);
+            let mut line = board.clone();
+            for &mv in &result.pv {
+                assert!(line.legal_moves().contains(&mv), "{}", position.name);
+                line.make_move(mv);
+            }
         }
     }
 }

@@ -57,6 +57,17 @@
 //! `info`, donne le coup, et arrête les fils auxiliaires quand il s'arrête.
 //! Avec un seul fil, la recherche est exactement celle d'avant la v0.8.
 //!
+//! # Évaluation
+//!
+//! Les feuilles sont évaluées par le réseau de neurones intégré
+//! ([`crate::nnue`]), ou par l'évaluation classique terme par terme
+//! ([`crate::eval`]) si on la choisit ([`Searcher::set_evaluator`]). Avec le
+//! réseau, chaque fil garde une pile d'accumulateurs, mise à jour à chaque
+//! coup qu'il joue. La sortie du réseau garde les connaissances de finale de
+//! l'évaluation classique ([`eval::with_endgame_knowledge`]) : le réseau seul
+//! ne sait pas que roi et cavalier ne peuvent pas mater, ni mater avec fou et
+//! cavalier.
+//!
 //! # Scores
 //!
 //! Un score est toujours exprimé du point de vue du camp au trait, en
@@ -85,8 +96,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::board::Board;
-use crate::eval::{evaluate, Value};
+use crate::eval::{self, Value};
 use crate::moves::{Move, MoveList};
+use crate::nnue::{self, Network, NnueStack};
 use ordering::{is_tactical, History, Killers, MovePicker, NO_KILLERS};
 use tt::{Bound, TranspositionTable, DEFAULT_HASH_MB};
 
@@ -312,6 +324,41 @@ fn null_move_reduction(depth: u32) -> u32 {
     }
 }
 
+/// Fonction d'évaluation des feuilles de la recherche.
+#[derive(Clone, Copy)]
+pub enum Evaluator {
+    /// Évaluation classique, terme par terme ([`crate::eval`]).
+    Classic,
+    /// Réseau de neurones ([`crate::nnue`]), mis à jour à chaque coup.
+    Network(&'static Network),
+}
+
+impl Evaluator {
+    /// Le réseau intégré à l'exécutable.
+    pub fn embedded() -> Evaluator {
+        Evaluator::Network(nnue::network())
+    }
+
+    /// Évaluation de `board`, du point de vue du camp au trait, calculée
+    /// entièrement (sans mise à jour incrémentale). La sortie du réseau est
+    /// complétée des connaissances de finale de l'évaluation classique.
+    pub fn evaluate(&self, board: &Board) -> Value {
+        match self {
+            Evaluator::Classic => eval::evaluate(board),
+            Evaluator::Network(net) => eval::with_endgame_knowledge(board, || net.evaluate(board)),
+        }
+    }
+}
+
+impl fmt::Debug for Evaluator {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Evaluator::Classic => write!(f, "Classic"),
+            Evaluator::Network(_) => write!(f, "Network"),
+        }
+    }
+}
+
 /// Moteur de recherche. Il conserve sa table de transposition d'une recherche
 /// à l'autre ; les coups killers et l'historique repartent de zéro à chaque
 /// recherche.
@@ -319,6 +366,7 @@ pub struct Searcher {
     tt: TranspositionTable,
     /// Nombre de fils de recherche, fil principal compris.
     threads: usize,
+    evaluator: Evaluator,
     /// Élagage par coup nul et réduction des coups tardifs : ils ne
     /// garantissent pas le score exact. Les tests les désactivent pour
     /// comparer la recherche à un minimax.
@@ -335,12 +383,13 @@ impl Searcher {
         Searcher::with_hash_mb(DEFAULT_HASH_MB)
     }
 
-    /// Moteur de recherche à un fil, avec une table de transposition de `mb`
-    /// mégaoctets (0 : sans table).
+    /// Moteur de recherche à un fil, avec le réseau intégré et une table de
+    /// transposition de `mb` mégaoctets (0 : sans table).
     pub fn with_hash_mb(mb: usize) -> Searcher {
         Searcher {
             tt: TranspositionTable::new(mb),
             threads: 1,
+            evaluator: Evaluator::embedded(),
             null_move_pruning: true,
             late_move_reductions: true,
             stop: Arc::new(AtomicBool::new(false)),
@@ -371,6 +420,16 @@ impl Searcher {
     /// Nombre de fils de recherche.
     pub fn threads(&self) -> usize {
         self.threads
+    }
+
+    /// Choisit l'évaluation des feuilles.
+    pub fn set_evaluator(&mut self, evaluator: Evaluator) {
+        self.evaluator = evaluator;
+    }
+
+    /// Évaluation des feuilles.
+    pub fn evaluator(&self) -> Evaluator {
+        self.evaluator
     }
 
     /// Ordre d'arrêt de [`Searcher::think`] : le passer à `true` (depuis un
@@ -431,6 +490,7 @@ impl Searcher {
             limits,
             root_moves: root_moves(board, limits),
             helper_nodes: (1..threads).map(|_| NodeCounter::default()).collect(),
+            evaluator: self.evaluator,
             null_move_pruning: self.null_move_pruning,
             late_move_reductions: self.late_move_reductions,
             start,
@@ -490,6 +550,7 @@ struct Shared<'a> {
     root_moves: MoveList,
     /// Nœuds visités par chaque fil auxiliaire, tels qu'il les a publiés.
     helper_nodes: Vec<NodeCounter>,
+    evaluator: Evaluator,
     null_move_pruning: bool,
     late_move_reductions: bool,
     /// Début de la recherche.
@@ -507,6 +568,9 @@ struct Worker<'a> {
     pv: Box<PvTable>,
     killers: Killers,
     history: History,
+    /// Avec le réseau, sa pile d'accumulateurs ; `None` avec l'évaluation
+    /// classique.
+    nnue: Option<NnueStack<'static>>,
     null_move_pruning: bool,
     late_move_reductions: bool,
     nodes: u64,
@@ -539,6 +603,10 @@ impl<'a> Worker<'a> {
             pv: Box::new(PvTable::new()),
             killers: Killers::new(),
             history: History::new(),
+            nnue: match shared.evaluator {
+                Evaluator::Classic => None,
+                Evaluator::Network(net) => Some(NnueStack::new(net)),
+            },
             null_move_pruning: shared.null_move_pruning,
             late_move_reductions: shared.late_move_reductions,
             nodes: 0,
@@ -633,6 +701,9 @@ impl<'a> Worker<'a> {
     fn search_root(&mut self, board: &mut Board, depth: u32) -> Option<Value> {
         self.seldepth = 0;
         self.root_score = -INFINITY;
+        if let Some(stack) = &mut self.nnue {
+            stack.reset(board);
+        }
         let score = self.negamax(board, depth, 0, -INFINITY, INFINITY);
         if self.stopped {
             return (!self.pv.line(0).is_empty()).then_some(self.root_score);
@@ -689,6 +760,52 @@ impl<'a> Worker<'a> {
         }
         self.deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// Joue `mv`, en l'annonçant d'abord à la pile du réseau.
+    #[inline]
+    fn make_move(&mut self, board: &mut Board, mv: Move) {
+        if let Some(stack) = &mut self.nnue {
+            stack.push(board, mv);
+        }
+        board.make_move(mv);
+    }
+
+    /// Annule `mv`, le dernier coup joué.
+    #[inline]
+    fn unmake_move(&mut self, board: &mut Board, mv: Move) {
+        board.unmake_move(mv);
+        if let Some(stack) = &mut self.nnue {
+            stack.pop();
+        }
+    }
+
+    /// Passe le tour.
+    #[inline]
+    fn make_null_move(&mut self, board: &mut Board) {
+        if let Some(stack) = &mut self.nnue {
+            stack.push_null();
+        }
+        board.make_null_move();
+    }
+
+    /// Annule le coup nul.
+    #[inline]
+    fn unmake_null_move(&mut self, board: &mut Board) {
+        board.unmake_null_move();
+        if let Some(stack) = &mut self.nnue {
+            stack.pop();
+        }
+    }
+
+    /// Évaluation statique de la position courante, du point de vue du camp
+    /// au trait : la même que [`Evaluator::evaluate`], plus vite.
+    #[inline]
+    fn evaluate(&mut self, board: &Board) -> Value {
+        match &mut self.nnue {
+            Some(stack) => eval::with_endgame_knowledge(board, || stack.evaluate(board)),
+            None => eval::evaluate(board),
+        }
     }
 
     /// Début commun à tous les nœuds : comptage, arrêt et règles de nulle.
@@ -775,7 +892,7 @@ impl<'a> Worker<'a> {
             };
         }
         if ply >= MAX_PLY - 1 {
-            return evaluate(board);
+            return self.evaluate(board);
         }
 
         let in_check = board.in_check();
@@ -794,12 +911,12 @@ impl<'a> Worker<'a> {
             && board.last_move() != Some(Move::NULL)
             && board.has_non_pawn_material(board.side_to_move())
             && !is_mate_score(beta)
-            && evaluate(board) >= beta
+            && self.evaluate(board) >= beta
         {
             let reduced = depth.saturating_sub(1 + null_move_reduction(depth));
-            board.make_null_move();
+            self.make_null_move(board);
             let score = -self.negamax(board, reduced, ply + 1, -beta, -beta + 1);
-            board.unmake_null_move();
+            self.unmake_null_move(board);
             if self.stopped {
                 return DRAW;
             }
@@ -825,7 +942,7 @@ impl<'a> Worker<'a> {
         let mut quiets_tried = MoveList::new();
         for (index, mv) in picker.enumerate() {
             let quiet = !is_tactical(mv);
-            board.make_move(mv);
+            self.make_move(board, mv);
             let score = if index == 0 {
                 // Premier coup, a priori le meilleur : fenêtre complète.
                 -self.negamax(board, depth - 1, ply + 1, -beta, -alpha)
@@ -846,19 +963,21 @@ impl<'a> Worker<'a> {
                 } else {
                     0
                 };
+                // Après un ordre d'arrêt, le score n'a plus de sens : aucune
+                // nouvelle recherche, qui compterait des nœuds en trop.
                 let mut score =
                     -self.negamax(board, depth - 1 - reduction, ply + 1, -alpha - 1, -alpha);
-                if score > alpha && reduction > 0 {
+                if !self.stopped && score > alpha && reduction > 0 {
                     // Mieux qu'attendu : on vérifie à pleine profondeur.
                     score = -self.negamax(board, depth - 1, ply + 1, -alpha - 1, -alpha);
                 }
-                if score > alpha && score < beta {
+                if !self.stopped && score > alpha && score < beta {
                     // Nouveau meilleur coup d'un nœud PV : son score exact.
                     score = -self.negamax(board, depth - 1, ply + 1, -beta, -alpha);
                 }
                 score
             };
-            board.unmake_move(mv);
+            self.unmake_move(board, mv);
             if self.stopped {
                 return DRAW;
             }
@@ -921,14 +1040,14 @@ impl<'a> Worker<'a> {
             return if in_check { mated_in(ply) } else { DRAW };
         }
         if ply >= MAX_PLY - 1 {
-            return evaluate(board);
+            return self.evaluate(board);
         }
 
         let mut best = -INFINITY;
         let picker = if in_check {
             MovePicker::new(board, &moves, None, NO_KILLERS, &self.history)
         } else {
-            let stand_pat = evaluate(board);
+            let stand_pat = self.evaluate(board);
             if stand_pat >= beta {
                 return stand_pat;
             }
@@ -938,9 +1057,9 @@ impl<'a> Worker<'a> {
         };
 
         for mv in picker {
-            board.make_move(mv);
+            self.make_move(board, mv);
             let score = -self.quiescence(board, ply + 1, -beta, -alpha);
-            board.unmake_move(mv);
+            self.unmake_move(board, mv);
             if self.stopped {
                 return DRAW;
             }

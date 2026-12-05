@@ -7,15 +7,17 @@
 //! équilibrée, et si elle n'a pas déjà été tirée.
 //!
 //! Le tirage ne dépend que de la graine et des réglages : la même graine donne
-//! les mêmes positions, avec la même version de Prime (une autre évaluation
-//! note les coups autrement).
+//! les mêmes positions, tant que l'évaluation ne change pas (une autre
+//! évaluation note les coups autrement). Les recherches utilisent
+//! l'évaluation classique : un nouveau réseau ne change pas les ouvertures.
 
 use std::collections::HashSet;
 
 use crate::board::Board;
 use crate::eval::Value;
 use crate::moves::Move;
-use crate::search::{Limits, Searcher};
+use crate::rng::Rng;
+use crate::search::{Evaluator, Limits, Searcher};
 
 /// Réglages de la génération.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,10 +64,12 @@ pub struct Openings {
 impl Openings {
     /// Générateur de graine `seed`.
     pub fn new(seed: u64, settings: OpeningSettings) -> Openings {
+        let mut searcher = Searcher::with_hash_mb(16);
+        searcher.set_evaluator(Evaluator::Classic);
         Openings {
             settings,
             rng: Rng::new(seed),
-            searcher: Searcher::with_hash_mb(16),
+            searcher,
             seen: HashSet::new(),
         }
     }
@@ -140,33 +144,6 @@ fn epd(board: &Board) -> String {
         .join(" ")
 }
 
-/// Générateur pseudo-aléatoire xorshift64, initialisé par splitmix64 pour que
-/// deux graines voisines donnent des suites sans rapport.
-struct Rng(u64);
-
-impl Rng {
-    fn new(seed: u64) -> Rng {
-        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        // L'état de xorshift ne doit jamais être nul.
-        Rng(z | 1)
-    }
-
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    /// Entier tiré dans `0..n` (`n` > 0).
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,19 +214,5 @@ mod tests {
             epd(&Board::startpos()),
             "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -"
         );
-    }
-
-    #[test]
-    fn random_numbers_cover_their_range() {
-        let mut rng = Rng::new(0);
-        let mut counts = [0u32; 5];
-        for _ in 0..5000 {
-            counts[rng.below(5)] += 1;
-        }
-        for count in counts {
-            assert!((800..1200).contains(&count), "{counts:?}");
-        }
-        // Graines voisines : suites différentes dès le premier tirage.
-        assert_ne!(Rng::new(1).next(), Rng::new(2).next());
     }
 }

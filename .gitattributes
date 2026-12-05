@@ -2,3 +2,7 @@
 # LF sur toutes les plateformes : bash refuse les scripts en CRLF.
 *.sh text eol=lf
 *.epd text eol=lf
+
+# Les réseaux de neurones sont binaires : jamais de conversion des fins de
+# ligne, qui les corromprait.
+*.nnue binary
