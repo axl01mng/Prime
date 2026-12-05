@@ -619,3 +619,141 @@ fn without_time(result: &SearchResult) -> SearchResult {
         ..result.clone()
     }
 }
+
+// --- Recherche parallèle ------------------------------------------------
+
+/// Moteur de recherche à `threads` fils.
+fn parallel(threads: usize) -> Searcher {
+    let mut searcher = Searcher::new();
+    searcher.set_threads(threads);
+    searcher
+}
+
+#[test]
+fn the_number_of_threads_is_bounded() {
+    let mut searcher = Searcher::new();
+    assert_eq!(searcher.threads(), 1);
+    searcher.set_threads(0);
+    assert_eq!(searcher.threads(), 1);
+    searcher.set_threads(10_000);
+    assert_eq!(searcher.threads(), MAX_THREADS);
+}
+
+#[test]
+fn several_threads_find_the_mates() {
+    for threads in [2, 4, 8] {
+        let mut searcher = parallel(threads);
+        let fen = "k7/8/2K5/8/8/8/8/7R w - - 0 1";
+        let result = searcher.search(&mut board(fen), 3);
+        assert_eq!(result.score, mate_in(3), "{threads} fils");
+        let mut line = board(fen);
+        play(
+            &mut line,
+            &result
+                .pv
+                .iter()
+                .map(Move::to_string)
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        assert!(line.in_check() && line.legal_moves().is_empty());
+
+        let result = searcher.search(&mut board("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1"), 5);
+        assert_eq!(
+            (best_move(&result).as_str(), result.score),
+            ("a1a8", mate_in(1))
+        );
+    }
+}
+
+#[test]
+fn several_threads_restore_the_board_and_give_a_legal_line() {
+    for position in REFERENCE_POSITIONS {
+        let mut board = board(position.fen);
+        let before = board.clone();
+        let result = parallel(4).search(&mut board, 6);
+        assert_eq!(board, before, "{}", position.name);
+        assert_eq!(result.depth, 6, "{}", position.name);
+        // La variante principale est celle du fil principal : une suite de
+        // coups légaux, qui commence par le coup choisi.
+        assert_eq!(result.pv.first().copied(), result.best_move);
+        let mut line = board.clone();
+        for &mv in &result.pv {
+            assert!(line.legal_moves().contains(&mv), "{}", position.name);
+            line.make_move(mv);
+        }
+    }
+}
+
+#[test]
+fn several_threads_obey_the_limits() {
+    let fen = REFERENCE_POSITIONS[1].fen;
+    // Profondeur : le fil principal rend compte de chacune.
+    let limits = Limits {
+        depth: Some(5),
+        ..Limits::default()
+    };
+    let mut depths = Vec::new();
+    let result = parallel(4).think(&mut board(fen), &limits, |r| depths.push(r.depth));
+    assert_eq!(depths, [1, 2, 3, 4, 5]);
+    assert_eq!(result.depth, 5);
+
+    // Nœuds : la limite compte ceux de tous les fils. Les fils auxiliaires
+    // publient leur compte avec retard : le total la dépasse un peu.
+    let limit = 200_000;
+    let limits = Limits {
+        nodes: Some(limit),
+        ..Limits::default()
+    };
+    let result = parallel(4).think(&mut board(fen), &limits, |_| {});
+    assert!(result.nodes < 2 * limit, "{}", result.nodes);
+    assert!(result.best_move.is_some());
+
+    // Temps.
+    let limits = Limits {
+        soft_time: Some(Duration::from_millis(50)),
+        hard_time: Some(Duration::from_millis(100)),
+        ..Limits::default()
+    };
+    let start = Instant::now();
+    let result = parallel(4).think(&mut board(fen), &limits, |_| {});
+    assert!(
+        start.elapsed() < Duration::from_millis(600),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(result.best_move.is_some());
+
+    // Ordre d'arrêt donné d'avance : seule la profondeur 1, que le fil
+    // principal termine toujours ; `search` l'ignore.
+    let mut searcher = parallel(4);
+    searcher.stop_flag().store(true, Ordering::SeqCst);
+    let result = searcher.think(&mut Board::startpos(), &Limits::default(), |_| {});
+    assert_eq!(result.depth, 1);
+    assert!(result.best_move.is_some());
+    assert_eq!(searcher.search(&mut Board::startpos(), 4).depth, 4);
+}
+
+#[test]
+fn several_threads_stop_on_order() {
+    // Recherche sans limite, arrêtée depuis un autre fil.
+    let mut searcher = parallel(4);
+    let stop = searcher.stop_flag();
+    let start = Instant::now();
+    let result = thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            stop.store(true, Ordering::SeqCst);
+        });
+        searcher.think(&mut Board::startpos(), &Limits::default(), |_| {})
+    });
+    assert!(
+        start.elapsed() < Duration::from_millis(1000),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(result.depth > 1);
+    assert!(Board::startpos()
+        .legal_moves()
+        .contains(&result.best_move.unwrap()));
+}

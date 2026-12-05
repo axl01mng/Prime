@@ -15,7 +15,7 @@ use prime::board::Board;
 use prime::eval::{evaluate, evaluate_detailed, Score, MAX_PHASE, SCALE_NORMAL};
 use prime::openings::{OpeningSettings, Openings};
 use prime::perft::{divide, perft, REFERENCE_POSITIONS};
-use prime::search::{Limits, Searcher, UciScore, MAX_DEPTH};
+use prime::search::{Limits, Searcher, UciScore, MAX_DEPTH, MAX_THREADS};
 use prime::{uci, ENGINE_NAME, ENGINE_VERSION};
 
 const USAGE: &str = "\
@@ -28,7 +28,8 @@ Usage:
   prime perft <depth> [<fen> | startpos] [moves <move>...]
                                perft with the node count of each move (divide)
   prime perft-suite            check the Chess Programming Wiki reference positions
-  prime bench [perft | search] speed benchmarks (both by default)
+  prime bench [perft | search [<threads>]]
+                               speed benchmarks (both by default, one thread)
   prime openings <count> [<seed>]
                                balanced opening positions (EPD) for tournaments
   prime help                   show this help
@@ -260,20 +261,29 @@ fn cmd_perft_suite() -> ExitCode {
     }
 }
 
-/// `prime bench [perft | search]` : vitesse de perft et de la recherche sur
-/// les positions de référence (les deux si rien n'est précisé).
+/// `prime bench [perft | search [<threads>]]` : vitesse de perft et de la
+/// recherche sur les positions de référence (les deux si rien n'est précisé,
+/// la recherche avec un seul fil).
 fn cmd_bench(args: &[String]) -> ExitCode {
     prime::init();
     match args.first().map(String::as_str) {
         None => {
             let perft_status = bench_perft();
             println!();
-            bench_search();
+            bench_search(1);
             perft_status
         }
         Some("perft") => bench_perft(),
         Some("search") => {
-            bench_search();
+            let threads = match args.get(1) {
+                None => Some(1),
+                Some(arg) => arg.parse::<usize>().ok(),
+            };
+            let (Some(threads @ 1..=MAX_THREADS), None) = (threads, args.get(2)) else {
+                eprintln!("usage: prime bench search [<threads 1-{MAX_THREADS}>]");
+                return ExitCode::from(2);
+            };
+            bench_search(threads);
             ExitCode::SUCCESS
         }
         Some(other) => {
@@ -296,16 +306,23 @@ const SEARCH_BENCH_DEPTHS: &[(&str, u32)] = &[
 ];
 
 /// Recherche jusqu'à une profondeur fixe sur les positions de référence, table
-/// de transposition vidée avant chacune. Le nombre total de nœuds sert de
-/// signature : il ne change que si la recherche ou l'évaluation change.
-fn bench_search() {
-    println!("{ENGINE_NAME} {ENGINE_VERSION} search benchmark (fixed depth)\n");
+/// de transposition vidée avant chacune. Avec un seul fil, le nombre total de
+/// nœuds sert de signature : il ne change que si la recherche ou l'évaluation
+/// change. Avec plusieurs fils, il varie d'une exécution à l'autre, et le
+/// temps mesure ce que les fils auxiliaires font gagner à profondeur égale.
+fn bench_search(threads: usize) {
+    let threads_note = match threads {
+        1 => String::new(),
+        n => format!(", {n} threads"),
+    };
+    println!("{ENGINE_NAME} {ENGINE_VERSION} search benchmark (fixed depth{threads_note})\n");
     println!(
         "{:<20} {:>5} {:>12} {:>9} {:>12}  {:<9} score",
         "position", "depth", "nodes", "time (s)", "speed", "best move"
     );
 
     let mut searcher = Searcher::new();
+    searcher.set_threads(threads);
     let mut total_nodes = 0;
     let mut total_time = Duration::ZERO;
     for &(name, depth) in SEARCH_BENCH_DEPTHS {

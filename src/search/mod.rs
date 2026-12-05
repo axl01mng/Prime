@@ -39,6 +39,24 @@
 //! commande, tests, banc d'essai) ; [`Searcher::think`] cherche sous des
 //! limites de profondeur, de nœuds ou de temps, et s'arrête sur ordre (UCI).
 //!
+//! # Recherche parallèle
+//!
+//! Avec plusieurs fils d'exécution ([`Searcher::set_threads`]), la recherche
+//! suit le schéma « Lazy SMP » : chaque fil cherche la même position par
+//! approfondissement itératif, avec ses propres coups killers, son propre
+//! historique et sa propre variante principale, et tous partagent la table de
+//! transposition. Le travail n'est pas réparti explicitement : un fil qui a
+//! fini de chercher une position y laisse son résultat, qu'un autre fil trouve
+//! dans la table au lieu de chercher la position à son tour. Les fils
+//! s'écartent vite les uns des autres (killers et historique différents,
+//! résultats arrivés dans la table à des moments différents) : ils explorent
+//! des coups différents en même temps, et chacun profite du travail des
+//! autres.
+//!
+//! Le fil principal décide seul : il surveille le temps, publie les lignes
+//! `info`, donne le coup, et arrête les fils auxiliaires quand il s'arrête.
+//! Avec un seul fil, la recherche est exactement celle d'avant la v0.8.
+//!
 //! # Scores
 //!
 //! Un score est toujours exprimé du point de vue du camp au trait, en
@@ -61,8 +79,9 @@ pub mod tt;
 mod tests;
 
 use std::fmt::{self, Write as _};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::board::Board;
@@ -77,6 +96,9 @@ pub const MAX_PLY: usize = 128;
 
 /// Profondeur de recherche maximale acceptée par [`Searcher::search`].
 pub const MAX_DEPTH: u32 = MAX_PLY as u32 - 1;
+
+/// Nombre maximal de fils de recherche (option UCI `Threads`).
+pub const MAX_THREADS: usize = 256;
 
 /// Borne supérieure de tous les scores.
 pub const INFINITY: Value = 32_000;
@@ -142,7 +164,9 @@ pub struct SearchResult {
     /// atteint pendant cette itération, quiescence comprise.
     pub seldepth: u32,
     /// Nombre de nœuds visités (positions atteintes, feuilles comprises),
-    /// toutes profondeurs confondues.
+    /// toutes profondeurs confondues, par tous les fils. Les fils auxiliaires
+    /// publient leur compte tous les 1024 nœuds : le total est à quelques
+    /// milliers de nœuds près.
     pub nodes: u64,
     /// Temps écoulé depuis le début de la recherche.
     pub elapsed: Duration,
@@ -187,7 +211,8 @@ impl SearchResult {
 
 /// Limites d'une recherche lancée par [`Searcher::think`]. Sans aucune limite,
 /// la recherche ne s'arrête que sur ordre (voir [`Searcher::stop_flag`]), sur
-/// un mat ou à la profondeur [`MAX_DEPTH`].
+/// un mat ou à la profondeur [`MAX_DEPTH`]. La limite de nœuds compte les
+/// nœuds de tous les fils.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Limits {
     /// Profondeur maximale, en demi-coups.
@@ -292,30 +317,15 @@ fn null_move_reduction(depth: u32) -> u32 {
 /// recherche.
 pub struct Searcher {
     tt: TranspositionTable,
-    pv: Box<PvTable>,
-    killers: Killers,
-    history: History,
+    /// Nombre de fils de recherche, fil principal compris.
+    threads: usize,
     /// Élagage par coup nul et réduction des coups tardifs : ils ne
     /// garantissent pas le score exact. Les tests les désactivent pour
     /// comparer la recherche à un minimax.
     null_move_pruning: bool,
     late_move_reductions: bool,
-    nodes: u64,
-    seldepth: usize,
-    /// Coups examinés à la racine.
-    root_moves: MoveList,
-    /// Meilleur coup de l'itération précédente, essayé en premier.
-    root_best: Option<Move>,
-    /// Score du meilleur coup de la racine déjà entièrement cherché.
-    root_score: Value,
     /// Ordre d'arrêt, partagé avec le fil qui lit les commandes UCI.
     stop: Arc<AtomicBool>,
-    /// Vrai dès que la recherche en cours doit s'interrompre.
-    stopped: bool,
-    /// Faux tant que la recherche ne doit pas être interrompue.
-    interruptible: bool,
-    node_limit: u64,
-    deadline: Option<Instant>,
 }
 
 impl Searcher {
@@ -325,26 +335,15 @@ impl Searcher {
         Searcher::with_hash_mb(DEFAULT_HASH_MB)
     }
 
-    /// Moteur de recherche avec une table de transposition de `mb`
+    /// Moteur de recherche à un fil, avec une table de transposition de `mb`
     /// mégaoctets (0 : sans table).
     pub fn with_hash_mb(mb: usize) -> Searcher {
         Searcher {
             tt: TranspositionTable::new(mb),
-            pv: Box::new(PvTable::new()),
-            killers: Killers::new(),
-            history: History::new(),
+            threads: 1,
             null_move_pruning: true,
             late_move_reductions: true,
-            nodes: 0,
-            seldepth: 0,
-            root_moves: MoveList::new(),
-            root_best: None,
-            root_score: -INFINITY,
             stop: Arc::new(AtomicBool::new(false)),
-            stopped: false,
-            interruptible: false,
-            node_limit: u64::MAX,
-            deadline: None,
         }
     }
 
@@ -363,6 +362,17 @@ impl Searcher {
         self.tt.clear();
     }
 
+    /// Fixe le nombre de fils de recherche, ramené entre 1 et
+    /// [`MAX_THREADS`].
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads.clamp(1, MAX_THREADS);
+    }
+
+    /// Nombre de fils de recherche.
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
     /// Ordre d'arrêt de [`Searcher::think`] : le passer à `true` (depuis un
     /// autre fil) interrompt la recherche, qui rend alors son meilleur
     /// résultat. C'est à l'appelant de le remettre à `false` avant une
@@ -379,7 +389,7 @@ impl Searcher {
             depth: Some(depth),
             ..Limits::default()
         };
-        self.iterate(board, &limits, false, |_| {})
+        self.run(board, &limits, false, |_| {})
     }
 
     /// Recherche sous des limites : profondeurs 1, 2, 3… jusqu'à ce qu'une
@@ -398,27 +408,185 @@ impl Searcher {
         limits: &Limits,
         report: impl FnMut(&SearchResult),
     ) -> SearchResult {
-        self.iterate(board, limits, true, report)
+        self.run(board, limits, true, report)
     }
 
-    /// Approfondissement itératif, commun à [`Searcher::search`] et
-    /// [`Searcher::think`].
-    fn iterate(
+    /// Lance la recherche, commune à [`Searcher::search`] et
+    /// [`Searcher::think`] : le fil courant devient le fil principal, et les
+    /// fils auxiliaires cherchent à ses côtés jusqu'à ce qu'il ait fini.
+    fn run(
         &mut self,
         board: &mut Board,
         limits: &Limits,
         interruptible: bool,
-        mut report: impl FnMut(&SearchResult),
+        report: impl FnMut(&SearchResult),
     ) -> SearchResult {
         let start = Instant::now();
-        self.prepare(board, limits, start);
+        self.tt.new_search();
+        let threads = self.threads;
+        let shared = Shared {
+            tt: &self.tt,
+            stop: &self.stop,
+            abort: AtomicBool::new(false),
+            limits,
+            root_moves: root_moves(board, limits),
+            helper_nodes: (1..threads).map(|_| NodeCounter::default()).collect(),
+            null_move_pruning: self.null_move_pruning,
+            late_move_reductions: self.late_move_reductions,
+            start,
+        };
+        if threads == 1 {
+            return Worker::new(&shared, 0).iterate(board, interruptible, report);
+        }
+        thread::scope(|scope| {
+            for index in 1..threads {
+                let mut board = board.clone();
+                let shared = &shared;
+                // Si le système refuse un fil de plus, la recherche se fait
+                // simplement avec moins de fils.
+                let _ = thread::Builder::new()
+                    .name(format!("search helper {index}"))
+                    .spawn_scoped(scope, move || Worker::new(shared, index).help(&mut board));
+            }
+            let result = Worker::new(&shared, 0).iterate(board, interruptible, report);
+            shared.abort.store(true, Ordering::Relaxed);
+            result
+        })
+    }
+}
+
+/// Coups à examiner à la racine : ceux de `limits.search_moves` qui sont
+/// légaux, ou tous les coups légaux s'il n'y en a aucun.
+fn root_moves(board: &Board, limits: &Limits) -> MoveList {
+    let legal = board.legal_moves();
+    let mut moves = MoveList::new();
+    for &mv in legal.iter() {
+        if limits.search_moves.contains(&mv) {
+            moves.push(mv);
+        }
+    }
+    if moves.is_empty() {
+        legal
+    } else {
+        moves
+    }
+}
+
+/// Compteur de nœuds d'un fil auxiliaire, seul sur sa ligne de cache : les
+/// fils qui écrivent dans des compteurs voisins ne se gênent pas.
+#[derive(Default)]
+#[repr(align(64))]
+struct NodeCounter(AtomicU64);
+
+/// Ce que les fils d'une même recherche partagent.
+struct Shared<'a> {
+    tt: &'a TranspositionTable,
+    /// Ordre d'arrêt venu de l'extérieur (UCI).
+    stop: &'a AtomicBool,
+    /// Le fil principal a fini : les fils auxiliaires s'arrêtent.
+    abort: AtomicBool,
+    limits: &'a Limits,
+    /// Coups examinés à la racine.
+    root_moves: MoveList,
+    /// Nœuds visités par chaque fil auxiliaire, tels qu'il les a publiés.
+    helper_nodes: Vec<NodeCounter>,
+    null_move_pruning: bool,
+    late_move_reductions: bool,
+    /// Début de la recherche.
+    start: Instant,
+}
+
+/// Recherche menée par un fil : chaque fil a sa variante principale, ses
+/// coups killers, son historique et ses compteurs.
+struct Worker<'a> {
+    shared: &'a Shared<'a>,
+    tt: &'a TranspositionTable,
+    stop: &'a AtomicBool,
+    /// 0 pour le fil principal, 1, 2… pour les fils auxiliaires.
+    index: usize,
+    pv: Box<PvTable>,
+    killers: Killers,
+    history: History,
+    null_move_pruning: bool,
+    late_move_reductions: bool,
+    nodes: u64,
+    seldepth: usize,
+    /// Meilleur coup de l'itération précédente, essayé en premier.
+    root_best: Option<Move>,
+    /// Score du meilleur coup de la racine déjà entièrement cherché.
+    root_score: Value,
+    /// Vrai dès que la recherche en cours doit s'interrompre.
+    stopped: bool,
+    /// Faux tant que la recherche ne doit pas être interrompue.
+    interruptible: bool,
+    node_limit: u64,
+    deadline: Option<Instant>,
+    /// Fil principal : nœuds des fils auxiliaires au dernier relevé.
+    helper_nodes: u64,
+}
+
+impl<'a> Worker<'a> {
+    /// Fil `index` (0 pour le fil principal) d'une recherche. Seul le fil
+    /// principal tient compte des limites de nœuds et de temps ; les fils
+    /// auxiliaires s'arrêtent avec lui, ou sur ordre d'arrêt.
+    fn new(shared: &'a Shared<'a>, index: usize) -> Worker<'a> {
+        let main = index == 0;
+        Worker {
+            shared,
+            tt: shared.tt,
+            stop: shared.stop,
+            index,
+            pv: Box::new(PvTable::new()),
+            killers: Killers::new(),
+            history: History::new(),
+            null_move_pruning: shared.null_move_pruning,
+            late_move_reductions: shared.late_move_reductions,
+            nodes: 0,
+            seldepth: 0,
+            root_best: None,
+            root_score: -INFINITY,
+            stopped: false,
+            interruptible: !main,
+            node_limit: match shared.limits.nodes {
+                Some(nodes) if main => nodes,
+                _ => u64::MAX,
+            },
+            deadline: match shared.limits.hard_time {
+                Some(time) if main => Some(shared.start + time),
+                _ => None,
+            },
+            helper_nodes: 0,
+        }
+    }
+
+    /// Approfondissement itératif du fil principal : profondeurs 1, 2, 3…
+    /// jusqu'à une limite, l'ordre d'arrêt ou un mat établi (voir
+    /// [`Searcher::think`]).
+    fn iterate(
+        &mut self,
+        board: &mut Board,
+        interruptible: bool,
+        mut report: impl FnMut(&SearchResult),
+    ) -> SearchResult {
+        let limits = self.shared.limits;
         let max_depth = limits.depth.unwrap_or(MAX_DEPTH).clamp(1, MAX_DEPTH);
 
         let mut best: Option<SearchResult> = None;
         for depth in 1..=max_depth {
             self.interruptible = interruptible && depth > 1;
-            let Some(result) = self.search_root(board, depth, start) else {
+            let Some(score) = self.search_root(board, depth) else {
                 break; // interrompue avant d'avoir fini son premier coup
+            };
+            let pv = self.pv.line(0).to_vec();
+            let result = SearchResult {
+                best_move: pv.first().copied(),
+                score,
+                depth,
+                seldepth: self.seldepth as u32,
+                nodes: self.total_nodes(),
+                elapsed: self.shared.start.elapsed(),
+                hashfull: self.tt.hashfull(),
+                pv,
             };
             report(&result);
             let interrupted = self.stopped;
@@ -427,8 +595,10 @@ impl Searcher {
             // sûr, même si les réductions ont pu en cacher un plus court.
             let settled = result.best_move.is_none() || is_mate_score(result.score);
             // Un seul coup légal : inutile de consommer le temps de la pendule.
-            let forced = self.root_moves.len() == 1 && limits.soft_time.is_some();
-            let out_of_time = limits.soft_time.is_some_and(|soft| start.elapsed() >= soft);
+            let forced = self.shared.root_moves.len() == 1 && limits.soft_time.is_some();
+            let out_of_time = limits
+                .soft_time
+                .is_some_and(|soft| self.shared.start.elapsed() >= soft);
             self.root_best = result.best_move;
             best = Some(result);
             if interrupted || settled || forced || out_of_time {
@@ -438,75 +608,87 @@ impl Searcher {
         best.expect("la profondeur 1 va toujours à son terme")
     }
 
-    /// Prépare une nouvelle recherche commençant à `start` : compteurs, coups
-    /// de la racine et limites.
-    fn prepare(&mut self, board: &Board, limits: &Limits, start: Instant) {
-        self.nodes = 0;
-        self.stopped = false;
-        self.root_best = None;
-        self.node_limit = limits.nodes.unwrap_or(u64::MAX);
-        self.deadline = limits.hard_time.map(|time| start + time);
-        self.tt.new_search();
-        self.killers.clear();
-        self.history.clear();
-
-        let legal = board.legal_moves();
-        self.root_moves.clear();
-        for &mv in legal.iter() {
-            if limits.search_moves.contains(&mv) {
-                self.root_moves.push(mv);
+    /// Approfondissement itératif d'un fil auxiliaire : il ne rend compte de
+    /// rien, il remplit la table jusqu'à l'arrêt du fil principal.
+    fn help(&mut self, board: &mut Board) {
+        let max_depth = self
+            .shared
+            .limits
+            .depth
+            .unwrap_or(MAX_DEPTH)
+            .clamp(1, MAX_DEPTH);
+        for depth in 1..=max_depth {
+            if self.search_root(board, depth).is_none() || self.stopped {
+                break;
             }
+            self.root_best = self.pv.line(0).first().copied();
         }
-        if self.root_moves.is_empty() {
-            self.root_moves = legal;
-        }
+        self.publish_nodes();
     }
 
-    /// Recherche de la racine à la profondeur `depth`. Si elle est
-    /// interrompue, renvoie le meilleur des coups entièrement cherchés, ou
-    /// `None` s'il n'y en a aucun.
-    fn search_root(
-        &mut self,
-        board: &mut Board,
-        depth: u32,
-        start: Instant,
-    ) -> Option<SearchResult> {
+    /// Recherche de la racine à la profondeur `depth` ; renvoie son score.
+    /// Si elle est interrompue, le score est celui du meilleur des coups
+    /// entièrement cherchés (`None` s'il n'y en a aucun), et la variante
+    /// principale est la sienne.
+    fn search_root(&mut self, board: &mut Board, depth: u32) -> Option<Value> {
         self.seldepth = 0;
         self.root_score = -INFINITY;
-        let mut score = self.negamax(board, depth, 0, -INFINITY, INFINITY);
+        let score = self.negamax(board, depth, 0, -INFINITY, INFINITY);
         if self.stopped {
-            if self.pv.line(0).is_empty() {
-                return None;
-            }
-            score = self.root_score;
+            return (!self.pv.line(0).is_empty()).then_some(self.root_score);
         }
-        let pv = self.pv.line(0).to_vec();
-        Some(SearchResult {
-            best_move: pv.first().copied(),
-            score,
-            depth,
-            seldepth: self.seldepth as u32,
-            nodes: self.nodes,
-            elapsed: start.elapsed(),
-            hashfull: self.tt.hashfull(),
-            pv,
-        })
+        Some(score)
+    }
+
+    /// Nœuds visités par tous les fils.
+    fn total_nodes(&self) -> u64 {
+        let helpers: u64 = self
+            .shared
+            .helper_nodes
+            .iter()
+            .map(|counter| counter.0.load(Ordering::Relaxed))
+            .sum();
+        self.nodes + helpers
+    }
+
+    /// Fil auxiliaire : publie son nombre de nœuds pour le fil principal.
+    fn publish_nodes(&self) {
+        self.shared.helper_nodes[self.index - 1]
+            .0
+            .store(self.nodes, Ordering::Relaxed);
     }
 
     /// Vrai si la recherche doit s'interrompre : ordre d'arrêt, limite de
-    /// nœuds ou délai dépassé.
+    /// nœuds ou délai dépassé pour le fil principal ; ordre d'arrêt ou fin du
+    /// fil principal pour un fil auxiliaire.
     #[inline]
     fn should_stop(&mut self) -> bool {
         if !self.interruptible || self.stopped {
             return self.stopped;
         }
+        let periodic = self.nodes % TIME_CHECK_INTERVAL == 0;
+        if self.index > 0 {
+            if periodic {
+                self.publish_nodes();
+            }
+            self.stopped =
+                self.stop.load(Ordering::Relaxed) || self.shared.abort.load(Ordering::Relaxed);
+            return self.stopped;
+        }
         self.stopped = self.stop.load(Ordering::Relaxed)
-            || self.nodes >= self.node_limit
-            || (self.nodes % TIME_CHECK_INTERVAL == 0
-                && self
-                    .deadline
-                    .is_some_and(|deadline| Instant::now() >= deadline));
+            || self.nodes + self.helper_nodes >= self.node_limit
+            || (periodic && self.periodic_check());
         self.stopped
+    }
+
+    /// Fil principal, tous les [`TIME_CHECK_INTERVAL`] nœuds : relève les
+    /// nœuds des fils auxiliaires et renvoie vrai si le délai est dépassé.
+    fn periodic_check(&mut self) -> bool {
+        if !self.shared.helper_nodes.is_empty() {
+            self.helper_nodes = self.total_nodes() - self.nodes;
+        }
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     /// Début commun à tous les nœuds : comptage, arrêt et règles de nulle.
@@ -581,7 +763,7 @@ impl Searcher {
         // Les coups sont générés avant de tester l'horizon : une position sans
         // coup légal est un mat ou un pat, quelle que soit la profondeur.
         let moves = if ply == 0 {
-            self.root_moves.clone()
+            self.shared.root_moves.clone()
         } else {
             board.legal_moves()
         };

@@ -11,6 +11,20 @@
 //! La table est un tableau d'entrées de 16 octets, indexé par le hash Zobrist
 //! de la position. Chaque entrée garde le hash complet, pour vérifier qu'elle
 //! décrit bien la position demandée.
+//!
+//! # Partage entre fils, sans verrou
+//!
+//! Tous les fils de la recherche lisent et écrivent la même table, sans
+//! verrou : une entrée est faite de deux mots de 64 bits atomiques, les
+//! données (coup, score, profondeur, nature et génération) et le hash combiné
+//! aux données par un « ou exclusif » (technique de Hyatt). Deux fils qui
+//! écrivent en même temps la même entrée peuvent y laisser le hash de l'un et
+//! les données de l'autre ; le hash reconstitué (`mot ^ données`) ne correspond
+//! alors à aucune des deux positions, et l'entrée est ignorée. Une lecture ne
+//! rend donc jamais des données mêlées. Les accès atomiques « relâchés » ne
+//! coûtent pas plus cher, sur x86-64, que des accès ordinaires.
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::eval::Value;
 use crate::moves::Move;
@@ -35,10 +49,9 @@ pub enum Bound {
     Upper,
 }
 
-/// Une entrée de la table, sur 16 octets.
+/// Données d'une entrée, tassées dans un mot de 64 bits (dont 48 utilisés).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-struct Entry {
-    key: u64,
+struct Data {
     mv: u16,
     score: i16,
     depth: u8,
@@ -47,7 +60,23 @@ struct Entry {
     flags: u8,
 }
 
-impl Entry {
+impl Data {
+    fn pack(self) -> u64 {
+        u64::from(self.mv)
+            | u64::from(self.score as u16) << 16
+            | u64::from(self.depth) << 32
+            | u64::from(self.flags) << 40
+    }
+
+    fn unpack(bits: u64) -> Data {
+        Data {
+            mv: bits as u16,
+            score: (bits >> 16) as u16 as i16,
+            depth: (bits >> 32) as u8,
+            flags: (bits >> 40) as u8,
+        }
+    }
+
     fn bound(self) -> Option<Bound> {
         match self.flags & 3 {
             1 => Some(Bound::Exact),
@@ -59,6 +88,32 @@ impl Entry {
 
     fn generation(self) -> u8 {
         self.flags >> 2
+    }
+}
+
+/// Une entrée de la table, sur 16 octets : le hash de la position combiné aux
+/// données par un « ou exclusif », et les données. Une entrée vide vaut zéro.
+#[derive(Debug, Default)]
+struct Entry {
+    key_xor_data: AtomicU64,
+    data: AtomicU64,
+}
+
+impl Entry {
+    /// Le hash et les données de l'entrée. Si l'entrée est en cours d'écriture
+    /// par un autre fil, le hash rendu ne correspond à aucune position réelle.
+    #[inline]
+    fn load(&self) -> (u64, Data) {
+        let data = self.data.load(Ordering::Relaxed);
+        let key = self.key_xor_data.load(Ordering::Relaxed) ^ data;
+        (key, Data::unpack(data))
+    }
+
+    #[inline]
+    fn save(&self, key: u64, data: Data) {
+        let data = data.pack();
+        self.key_xor_data.store(key ^ data, Ordering::Relaxed);
+        self.data.store(data, Ordering::Relaxed);
     }
 }
 
@@ -99,7 +154,11 @@ fn score_from_tt(score: i16, ply: usize) -> Value {
     }
 }
 
-/// La table de transposition.
+/// La table de transposition. Pendant une recherche, tous les fils la
+/// partagent par une référence commune : [`probe`](Self::probe),
+/// [`store`](Self::store) et [`hashfull`](Self::hashfull) ne demandent pas
+/// d'accès exclusif. Entre deux recherches, les autres méthodes la
+/// redimensionnent, la vident ou changent de génération.
 pub struct TranspositionTable {
     entries: Vec<Entry>,
     /// Génération courante, incrémentée à chaque recherche : les entrées des
@@ -129,7 +188,7 @@ impl TranspositionTable {
         entries
             .try_reserve_exact(len)
             .map_err(|_| format!("cannot allocate {mb} MB for the hash table"))?;
-        entries.resize(len, Entry::default());
+        entries.resize_with(len, Entry::default);
         self.entries = entries;
         self.generation = 0;
         Ok(())
@@ -137,7 +196,9 @@ impl TranspositionTable {
 
     /// Vide la table (nouvelle partie).
     pub fn clear(&mut self) {
-        self.entries.fill(Entry::default());
+        for entry in &mut self.entries {
+            *entry = Entry::default();
+        }
         self.generation = 0;
     }
 
@@ -171,15 +232,15 @@ impl TranspositionTable {
         if self.entries.is_empty() {
             return None;
         }
-        let entry = self.entries[self.index(key)];
-        let bound = entry.bound()?;
-        if entry.key != key {
+        let (entry_key, data) = self.entries[self.index(key)].load();
+        let bound = data.bound()?;
+        if entry_key != key {
             return None;
         }
         Some(TtHit {
-            mv: (entry.mv != 0).then(|| Move::from_u16(entry.mv)),
-            score: score_from_tt(entry.score, ply),
-            depth: u32::from(entry.depth),
+            mv: (data.mv != 0).then(|| Move::from_u16(data.mv)),
+            score: score_from_tt(data.score, ply),
+            depth: u32::from(data.depth),
             bound,
         })
     }
@@ -193,7 +254,7 @@ impl TranspositionTable {
     /// même position est conservé.
     #[inline]
     pub fn store(
-        &mut self,
+        &self,
         key: u64,
         mv: Option<Move>,
         score: Value,
@@ -205,19 +266,19 @@ impl TranspositionTable {
             return;
         }
         let generation = self.generation;
-        let index = self.index(key);
-        let entry = &mut self.entries[index];
-        let same_position = entry.key == key && entry.bound().is_some();
+        let entry = &self.entries[self.index(key)];
+        let (entry_key, old) = entry.load();
+        let same_position = entry_key == key && old.bound().is_some();
         let replace = same_position
-            || entry.bound().is_none()
-            || entry.generation() != generation
-            || depth >= u32::from(entry.depth);
+            || old.bound().is_none()
+            || old.generation() != generation
+            || depth >= u32::from(old.depth);
         if !replace {
             return;
         }
         let mv = match mv {
             Some(mv) => mv.to_u16(),
-            None if same_position => entry.mv,
+            None if same_position => old.mv,
             None => 0,
         };
         let bound_bits = match bound {
@@ -225,13 +286,15 @@ impl TranspositionTable {
             Bound::Lower => 2,
             Bound::Upper => 3,
         };
-        *entry = Entry {
+        entry.save(
             key,
-            mv,
-            score: score_to_tt(score, ply),
-            depth: depth.min(u32::from(u8::MAX)) as u8,
-            flags: (generation << 2) | bound_bits,
-        };
+            Data {
+                mv,
+                score: score_to_tt(score, ply),
+                depth: depth.min(u32::from(u8::MAX)) as u8,
+                flags: (generation << 2) | bound_bits,
+            },
+        );
     }
 
     /// Remplissage en pour mille, estimé sur les 1000 premières entrées : part
@@ -243,7 +306,8 @@ impl TranspositionTable {
         }
         let used = sample
             .iter()
-            .filter(|entry| entry.bound().is_some() && entry.generation() == self.generation)
+            .map(|entry| entry.load().1)
+            .filter(|data| data.bound().is_some() && data.generation() == self.generation)
             .count();
         (used * 1000 / sample.len()) as u32
     }
@@ -267,8 +331,30 @@ mod tests {
     }
 
     #[test]
+    fn data_survive_packing() {
+        for data in [
+            Data::default(),
+            Data {
+                mv: some_move().to_u16(),
+                score: -31_000,
+                depth: 255,
+                flags: 0xff,
+            },
+            Data {
+                mv: u16::MAX,
+                score: i16::MAX,
+                depth: 7,
+                flags: (63 << 2) | 1,
+            },
+        ] {
+            assert_eq!(Data::unpack(data.pack()), data);
+            assert_eq!(data.pack() >> 48, 0);
+        }
+    }
+
+    #[test]
     fn store_then_probe() {
-        let mut tt = TranspositionTable::new(1);
+        let tt = TranspositionTable::new(1);
         let key = 0x1234_5678_9abc_def0;
         assert_eq!(tt.probe(key, 0), None);
         tt.store(key, Some(some_move()), -42, 5, Bound::Lower, 3);
@@ -282,8 +368,67 @@ mod tests {
     }
 
     #[test]
-    fn mate_scores_follow_the_distance_to_the_root() {
+    fn a_torn_entry_is_ignored() {
+        let tt = TranspositionTable::new(1);
+        let (key, other) = (0x0123_4567_89ab_cdef, 0x0123_4567_89ab_cdee);
+        assert_eq!(tt.index(other), tt.index(key));
+        tt.store(key, Some(some_move()), 10, 4, Bound::Exact, 0);
+        // Un autre fil écrit la même entrée pour une autre position, mais
+        // seules ses données ont remplacé les nôtres (écritures croisées).
+        let entry = &tt.entries[tt.index(key)];
+        let theirs = Data {
+            mv: 0,
+            score: -500,
+            depth: 9,
+            flags: 2,
+        };
+        entry.data.store(theirs.pack(), Ordering::Relaxed);
+        assert_eq!(tt.probe(key, 0), None);
+        assert_eq!(tt.probe(other, 0), None);
+        // L'écriture complète de l'autre fil rend l'entrée de nouveau lisible.
+        entry.save(other, theirs);
+        assert_eq!(tt.probe(other, 0).unwrap().score, -500);
+        assert_eq!(tt.probe(key, 0), None);
+    }
+
+    #[test]
+    fn threads_share_the_table_without_mixing_entries() {
+        // Huit fils écrivent et relisent sans cesse des positions qui se
+        // disputent les mêmes 64 entrées. Chaque position a ses propres
+        // données (déduites de son hash) : une lecture qui mêlerait deux
+        // écritures serait repérée.
         let mut tt = TranspositionTable::new(1);
+        tt.entries.truncate(64);
+        let data_of = |key: u64| ((key % 2000) as Value - 1000, 1 + (key % 60) as u32);
+        let hits = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for thread in 0..8u64 {
+                let (tt, hits) = (&tt, &hits);
+                scope.spawn(move || {
+                    let mut key = thread + 1;
+                    for _ in 0..200_000 {
+                        key = key.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(thread);
+                        let (score, depth) = data_of(key);
+                        tt.store(key, None, score, depth, Bound::Exact, 0);
+                        let probe = key.wrapping_mul(0xD1B5_4A32_D192_ED03);
+                        if let Some(hit) = tt.probe(probe, 0) {
+                            assert_eq!((hit.score, hit.depth), data_of(probe));
+                            hits.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if let Some(hit) = tt.probe(key, 0) {
+                            assert_eq!((hit.score, hit.depth), data_of(key));
+                            hits.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert!(hits.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn mate_scores_follow_the_distance_to_the_root() {
+        let tt = TranspositionTable::new(1);
         // Mat en 5 demi-coups depuis la racine, vu à 2 demi-coups de la racine
         // (donc mat en 3 depuis cette position).
         tt.store(1, None, mate_in(5), 4, Bound::Exact, 2);
@@ -338,7 +483,7 @@ mod tests {
         tt.resize(2).unwrap();
         assert_eq!(tt.len(), 131_072);
         // Une table désactivée n'enregistre rien.
-        let mut disabled = TranspositionTable::new(0);
+        let disabled = TranspositionTable::new(0);
         disabled.store(1, None, 0, 1, Bound::Exact, 0);
         assert_eq!(disabled.probe(1, 0), None);
         assert_eq!(disabled.hashfull(), 0);

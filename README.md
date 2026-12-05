@@ -23,7 +23,10 @@ Prime tire lui-même un livre de 5000 ouvertures équilibrées, et un script fai
 jouer deux versions l'une contre l'autre sous l'arbitrage de cutechess-cli
 pour mesurer leur écart d'Elo. Rejoué ainsi sur 1000 parties à 10 s plus 0,1 s
 par coup, le match de la v0.6 contre la v0.5 donne 80 % des points à la v0.6,
-environ +242 Elo.
+environ +242 Elo. La v0.8 cherche sur plusieurs fils d'exécution à la fois,
+qui se partagent la table de transposition sans verrou (« Lazy SMP »). Contre
+elle-même sur un seul fil, à la même cadence, elle marque 64 % des points avec
+2 fils (environ +98 Elo) et 74 % avec 4 fils (environ +182 Elo).
 
 ## Fonctionnalités
 
@@ -147,6 +150,21 @@ environ +242 Elo.
   test séquentiel (SPRT) qui s'arrête dès que les parties ont tranché ; bilan
   des fins de partie anormales (temps dépassé, coup illégal, plantage).
 
+### Recherche parallèle (v0.8)
+
+- **Plusieurs fils de recherche** : option UCI `Threads` (1 par défaut, de 1
+  à 256). Tous les fils cherchent la même position et partagent la table de
+  transposition (« Lazy SMP ») : chacun profite de ce que les autres y
+  inscrivent. Le fil principal gère le temps, envoie les lignes `info` et
+  donne le coup.
+- **Table de transposition partagée sans verrou** : les fils y lisent et
+  écrivent en même temps, sans s'attendre ; une entrée abîmée par deux
+  écritures simultanées est reconnue et ignorée.
+- Avec un seul fil, la recherche est exactement celle de la v0.7 (le
+  benchmark visite les mêmes nœuds).
+- `prime bench search <fils>` mesure la recherche sur plusieurs fils, et
+  `tournament/match.sh --threads` fait jouer des moteurs multithreads.
+
 ## Compiler
 
 Prérequis : Rust stable, installé avec [rustup](https://rustup.rs). Prime est
@@ -185,27 +203,29 @@ uci
 isready
 position startpos moves e2e4 e7e5
 go depth 5
-id name Prime 0.6.0
+id name Prime 0.8.0
 id author Axel Besombes
 option name Hash type spin default 16 min 1 max 4096
 option name Clear Hash type button
+option name Threads type spin default 1 min 1 max 256
 option name Move Overhead type spin default 30 min 0 max 5000
 uciok
 readyok
-info depth 1 seldepth 3 score cp 64 nodes 36 nps 1353383 hashfull 0 time 0 pv b1c3
-info depth 2 seldepth 6 score cp 0 nodes 164 nps 1326860 hashfull 0 time 0 pv b1c3 b8c6
-info depth 3 seldepth 9 score cp 53 nodes 698 nps 1839262 hashfull 0 time 0 pv b1c3 b8c6 g1f3
-info depth 4 seldepth 10 score cp 0 nodes 4393 nps 3049000 hashfull 2 time 1 pv b1c3 b8c6 g1f3 g8f6
-info depth 5 seldepth 11 score cp 54 nodes 7742 nps 3233783 hashfull 2 time 2 pv b1c3 b8c6 g1f3 g8f6 d2d4
+info depth 1 seldepth 3 score cp 64 nodes 36 nps 445544 hashfull 0 time 0 pv b1c3
+info depth 2 seldepth 6 score cp 0 nodes 164 nps 786948 hashfull 0 time 0 pv b1c3 b8c6
+info depth 3 seldepth 9 score cp 53 nodes 698 nps 1343858 hashfull 0 time 0 pv b1c3 b8c6 g1f3
+info depth 4 seldepth 10 score cp 0 nodes 4393 nps 2537692 hashfull 2 time 1 pv b1c3 b8c6 g1f3 g8f6
+info depth 5 seldepth 11 score cp 54 nodes 7742 nps 2788804 hashfull 2 time 2 pv b1c3 b8c6 g1f3 g8f6 d2d4
 bestmove b1c3
 ```
 
 Une ligne `info` est envoyée à la fin de chaque profondeur : profondeur
 nominale et profondeur sélective (`seldepth`, la plus longue suite de coups
 examinée, quiescence comprise), score du point de vue du camp au trait, nœuds
-visités depuis le début (toutes profondeurs confondues), vitesse, remplissage
-de la table de transposition (`hashfull`, en pour mille), temps écoulé en
-millisecondes et variante principale.
+visités depuis le début (toutes profondeurs et tous fils confondus), vitesse,
+remplissage de la table de transposition (`hashfull`, en pour mille), temps
+écoulé en millisecondes et variante principale. Avec plusieurs fils, les
+profondeurs, le score et la variante sont ceux du fil principal.
 
 | commande | effet |
 |----------|-------|
@@ -213,6 +233,7 @@ millisecondes et variante principale.
 | `isready` | `readyok`, immédiatement, même pendant une recherche |
 | `setoption name Hash value <Mo>` | taille de la table de transposition (16 Mo par défaut, de 1 à 4096) ; la table est vidée |
 | `setoption name Clear Hash` | vide la table de transposition |
+| `setoption name Threads value <n>` | nombre de fils de recherche (1 par défaut, de 1 à 256) |
 | `setoption name Move Overhead value <ms>` | marge de temps réservée à chaque coup (30 ms par défaut, de 0 à 5000) |
 | `ucinewgame` | nouvelle partie : retour à la position initiale, table de transposition vidée |
 | `position startpos [moves <coup>...]` | position initiale, suivie de coups en notation UCI |
@@ -246,8 +267,8 @@ inconnue, FEN invalide (la position reste inchangée), coup illégal dans
 `position` (la position s'arrête au coup précédent, comme le fait Stockfish).
 `debug`, `register` et `ponderhit` sont acceptés sans effet : Prime ne
 réfléchit pas pendant le temps de l'adversaire et ne déclare donc pas
-l'option `Ponder`. Les options `Hash` et `Clear Hash` reçues pendant une
-recherche prennent effet à la fin de celle-ci.
+l'option `Ponder`. Les options `Hash`, `Clear Hash` et `Threads` reçues
+pendant une recherche prennent effet à la fin de celle-ci.
 
 Si l'entrée se termine sans `quit` (commandes envoyées par un script, comme
 `printf 'position startpos\ngo depth 6\n' | prime`), une recherche limitée va à
@@ -463,6 +484,7 @@ en cas d'écart.
 prime bench            # perft puis recherche
 prime bench perft      # perft seul
 prime bench search     # recherche seule
+prime bench search 4   # recherche seule, sur 4 fils
 ```
 
 **perft.** Mesure la vitesse de perft (environ 777 millions de nœuds) et
@@ -472,44 +494,88 @@ moteurs : c'est possible parce que le générateur ne produit que des coups
 légaux.
 
 **Recherche.** Cherche chaque position de référence à une profondeur fixe,
-avec une table de transposition vidée avant chaque position. Le nombre total de
-nœuds est une signature : il ne change que si la recherche ou l'évaluation
-change.
+avec une table de transposition vidée avant chaque position, sur un seul fil
+sauf si on en demande plus. Avec un seul fil, le nombre total de nœuds est une
+signature : il ne change que si la recherche ou l'évaluation change.
 
-Résultats sur la machine de développement (un seul thread). Les temps varient
-d'une exécution à l'autre : avec un code perft identique, la mesure de la v0.1
-donnait 238 Mnps au total, celle de la v0.3 341 Mnps, celle de la v0.5
-356 Mnps.
+Résultats de la v0.8 sur la machine de développement (`prime bench`, un seul
+fil). Les temps varient d'une exécution à l'autre : avec un code perft
+identique, la mesure de la v0.1 donnait 238 Mnps au total, celle de la v0.3
+341 Mnps, celle de la v0.5 356 Mnps, celle de la v0.6 331 Mnps.
 
 | perft              | profondeur |      nœuds | temps (s) |     vitesse |
 |--------------------|-----------:|-----------:|----------:|------------:|
-| startpos           |          6 | 119060324  |     0,338 | 351,9 Mnps  |
-| kiwipete           |          5 | 193690690  |     0,449 | 431,4 Mnps  |
-| position3          |          7 | 178633661  |     0,896 | 199,3 Mnps  |
-| position4          |          5 | 15833292   |     0,044 | 360,5 Mnps  |
-| position4-mirrored |          5 | 15833292   |     0,042 | 375,1 Mnps  |
-| position5          |          5 | 89941194   |     0,222 | 404,6 Mnps  |
-| position6          |          5 | 164075551  |     0,355 | 462,2 Mnps  |
-| **total**          |            | 777068004  |     2,347 | **331,1 Mnps** |
+| startpos           |          6 | 119060324  |     0,315 | 378,3 Mnps  |
+| kiwipete           |          5 | 193690690  |     0,421 | 460,3 Mnps  |
+| position3          |          7 | 178633661  |     0,795 | 224,7 Mnps  |
+| position4          |          5 | 15833292   |     0,041 | 381,8 Mnps  |
+| position4-mirrored |          5 | 15833292   |     0,041 | 386,1 Mnps  |
+| position5          |          5 | 89941194   |     0,213 | 422,8 Mnps  |
+| position6          |          5 | 164075551  |     0,341 | 480,5 Mnps  |
+| **total**          |            | 777068004  |     2,167 | **358,5 Mnps** |
 
 | recherche          | profondeur |     nœuds | temps (s) |    vitesse | coup  | score    |
 |--------------------|-----------:|----------:|----------:|-----------:|-------|----------|
-| startpos           |         12 | 1384360   |     0,403 |  3,4 Mnps  | g1f3  | cp 12    |
-| kiwipete           |         10 | 1578479   |     0,499 |  3,2 Mnps  | e2a6  | cp -10   |
-| position3          |         18 | 1365437   |     0,299 |  4,6 Mnps  | b4f4  | cp 87    |
-| position4          |         11 | 833294    |     0,246 |  3,4 Mnps  | c4c5  | cp -435  |
-| position4-mirrored |         11 | 838929    |     0,247 |  3,4 Mnps  | c5c4  | cp -435  |
-| position5          |         13 | 1372712   |     0,377 |  3,6 Mnps  | d7c8q | cp 516   |
-| position6          |         12 | 2451930   |     0,696 |  3,5 Mnps  | c3d5  | cp 63    |
-| **total**          |            | 9825141   |     2,768 | **3,6 Mnps** |     |          |
+| startpos           |         12 | 1384360   |     0,386 |  3,6 Mnps  | g1f3  | cp 12    |
+| kiwipete           |         10 | 1578479   |     0,453 |  3,5 Mnps  | e2a6  | cp -10   |
+| position3          |         18 | 1365437   |     0,277 |  4,9 Mnps  | b4f4  | cp 87    |
+| position4          |         11 | 833294    |     0,222 |  3,8 Mnps  | c4c5  | cp -435  |
+| position4-mirrored |         11 | 838929    |     0,226 |  3,7 Mnps  | c5c4  | cp -435  |
+| position5          |         13 | 1372712   |     0,358 |  3,8 Mnps  | d7c8q | cp 516   |
+| position6          |         12 | 2451930   |     0,641 |  3,8 Mnps  | c3d5  | cp 63    |
+| **total**          |            | 9825141   |     2,563 | **3,8 Mnps** |     |          |
 
 Les profondeurs du benchmark de recherche sont relevées à chaque version qui
 accélère la recherche (en v0.5, de 3 à 6 demi-coups selon la position), pour
 qu'il dure toujours environ deux secondes. La v0.6 les garde : elle ne cherche
 pas plus vite, et les mêmes profondeurs la comparent directement à la v0.5.
-Les positions 4 et 4 symétrique donnent le même score, comme attendu ; leurs
-nombres de nœuds diffèrent parce que les coups de même valeur y sont essayés
-dans un autre ordre.
+La v0.7 et la v0.8 (sur un seul fil) cherchent exactement comme la v0.6 :
+mêmes coups, mêmes scores, mêmes nœuds. Les positions 4 et 4 symétrique
+donnent le même score, comme attendu ; leurs nombres de nœuds diffèrent parce
+que les coups de même valeur y sont essayés dans un autre ordre.
+
+**Plusieurs fils.** `prime bench search <fils>` fait la même recherche sur
+plusieurs fils. Deux mesures pour chaque nombre de fils (totaux du benchmark,
+sur 8 cœurs) :
+
+| fils | temps (s)     | nœuds                     | vitesse          | temps gagné |
+|-----:|---------------|---------------------------|------------------|------------:|
+|    1 | 2,563         | 9 825 141                 | 3,8 Mnps         |             |
+|    2 | 2,189 · 2,225 | 16 849 047 · 17 134 969   | 7,7 Mnps         |      × 1,16 |
+|    4 | 1,699 · 1,690 | 24 768 203 · 25 107 058   | 14,6 · 14,9 Mnps |      × 1,51 |
+|    8 | 1,401 · 1,409 | 37 438 245 · 38 126 399   | 26,7 · 27,1 Mnps |      × 1,82 |
+
+La vitesse croît presque comme le nombre de fils (× 2,0 à 2 fils, × 3,9 à 4,
+× 7,1 à 8), mais une profondeur donnée n'est atteinte qu'un peu plus tôt : les
+fils cherchent en bonne partie les mêmes positions, et le fil principal doit
+toujours parcourir lui-même chaque profondeur. Le travail en plus n'est pas
+perdu pour autant : les fils auxiliaires examinent d'autres coups, et
+remplissent la table de résultats que le fil principal n'a pas à calculer.
+C'est en parties que se mesure le gain (voir [Tournois](#tournois)). Avec
+plusieurs fils, la recherche n'est plus reproductible : les nœuds, et parfois
+le coup ou le score, changent d'une exécution à l'autre (`b1c3`, cp 14, au
+lieu de `g1f3`, cp 12, depuis la position initiale à 4 fils).
+
+Profondeur entièrement cherchée en 2 s par position (`go movetime 2030`) par
+la v0.8, selon le nombre de fils (option `Threads`) :
+
+| position           | 1 fil | 2 fils | 4 fils | 8 fils |
+|--------------------|------:|-------:|-------:|-------:|
+| startpos           |    14 |     15 |     16 |     17 |
+| kiwipete           |    12 |     12 |     13 |     13 |
+| position3          |    22 |     22 |     24 |     24 |
+| position4          |    15 |     15 |     16 |     16 |
+| position4-mirrored |    14 |     15 |     15 |     16 |
+| position5          |    15 |     16 |     17 |     18 |
+| position6          |    13 |     13 |     14 |     15 |
+
+C'est la profondeur du fil principal, la dernière terminée avant l'échéance.
+Avec 4 fils, il va un à deux demi-coups plus loin qu'avec un seul. Une
+seconde série de mesures donne les mêmes profondeurs, à un demi-coup près dans
+trois cases. Mesurée de la même façon, la v0.7 atteint les mêmes profondeurs
+que la v0.8 sur un seul fil (15 sur la position 4 symétrique) ; les écarts
+d'un demi-coup avec la colonne v0.6 du tableau plus bas tiennent au moment de
+la mesure, pas à la recherche.
 
 **v0.5 contre v0.6, à profondeurs égales** (celles du benchmark) :
 
@@ -651,11 +717,19 @@ tournament/match.sh v0.6.0 v0.5.0
 
 Une version est une révision git (tag, branche, commit), `.` pour l'arbre de
 travail, ou le chemin d'un exécutable. Par défaut, le match compte 1000
-parties à 10 s plus 0,1 s par coup, jouées par autant de parties simultanées
-que de processeurs moins un, avec 16 Mo de table de transposition par moteur ;
-`--games`, `--tc`, `--concurrency` et `--hash` changent ces réglages (détails
-avec `--help`). Chaque partie part d'une ouverture tirée au hasard dans
-`tournament/openings.epd`, jouée deux fois en inversant les couleurs.
+parties à 10 s plus 0,1 s par coup, avec 16 Mo de table de transposition et un
+seul fil de recherche par moteur, et joue autant de parties simultanées que de
+processeurs moins un ; `--games`, `--tc`, `--hash` et `--concurrency` changent
+ces réglages (détails avec `--help`). Chaque partie part d'une ouverture tirée
+au hasard dans `tournament/openings.epd`, jouée deux fois en inversant les
+couleurs.
+
+`--threads 4,1` donne 4 fils de recherche au premier moteur et 1 au second
+(`--threads 4` en donne 4 à chacun), et le nombre de fils s'ajoute au nom du
+moteur (`v0.8.0-t4`). Les deux moteurs ne réfléchissent jamais en même temps :
+une partie occupe autant de processeurs que le plus gourmand des deux, et le
+nombre de parties simultanées est divisé d'autant (7 / 4, soit une partie à la
+fois, sur 8 processeurs).
 
 Le script affiche la sortie de cutechess-cli : une ligne au début et à la fin
 de chaque partie, le score après chacune et, toutes les 50 parties, l'écart
@@ -735,18 +809,48 @@ réglages par défaut, sur 400 parties (1000 pour la v0.6) :
 | v0.5 contre v0.4 |     400 |   +320 −20 =60 |  87,5 % |  +338 ± 42 |
 | v0.6 contre v0.5 |    1000 | +718 −116 =166 |  80,1 % |  +242 ± 23 |
 | v0.7 contre v0.6 |     400 | +123 −105 =172 |  52,2 % |   +16 ± 26 |
+| v0.8 contre v0.7 |     400 | +106 −115 =179 |  48,9 % |    −8 ± 25 |
 
 Plus le score s'éloigne de 50 %, moins l'écart d'Elo est précis : contre la
 v0.3, la v0.4 gagne presque toutes ses parties, et ses +822 Elo ne sont qu'un
-ordre de grandeur. Le dernier match sert de témoin : la v0.7 ne change ni la
-recherche ni l'évaluation (le benchmark visite les mêmes 9 825 141 nœuds), les
-deux moteurs ont donc la même force, et l'écart mesuré n'est que du hasard :
-son intervalle, de −10 à +41 Elo, contient 0. Ce match a lui aussi connu 4
-pertes au temps (3 pour la v0.6, 1 pour la v0.7), toutes en moins de deux
-secondes, pendant un nouveau blocage de la machine : dans les parties alors en
-cours, les deux moteurs, pourtant identiques, ont dépassé ensemble leur
-limite, jusqu'à réfléchir 3,6 s au lieu de 0,6 s au plus. Les matchs de la
-v0.4 et de la v0.5 n'en ont eu aucune.
+ordre de grandeur. Les deux derniers matchs servent de témoins : la v0.7 ne
+change ni la recherche ni l'évaluation, et la v0.8, sur un seul fil, cherche
+exactement comme elle (le benchmark visite les mêmes 9 825 141 nœuds). Les
+moteurs opposés ont donc la même force, et les écarts mesurés ne sont que du
+hasard : leurs intervalles, de −10 à +41 Elo puis de −33 à +18, contiennent 0.
+Le match de la v0.7 a lui aussi connu 4 pertes au temps (3 pour la v0.6, 1
+pour la v0.7), toutes en moins de deux secondes, pendant un nouveau blocage
+de la machine : dans les parties alors en cours, les deux moteurs, pourtant
+identiques, ont dépassé ensemble leur limite, jusqu'à réfléchir 3,6 s au lieu
+de 0,6 s au plus. Les matchs de la v0.4, de la v0.5 et de la v0.8 n'en ont eu
+aucune ; dans celui de la v0.8, aucun des 49 611 coups n'a dépassé de plus de
+0,1 s la limite que s'impose Prime.
+
+**Plusieurs fils.** La v0.8 sur plusieurs fils contre elle-même sur un seul,
+avec les autres réglages par défaut :
+
+```sh
+tournament/match.sh --threads 2,1 -g 400 . .
+tournament/match.sh --threads 4,1 -g 200 . .
+```
+
+| match           | parties | simultanées |         score |  points |       Elo |
+|-----------------|--------:|------------:|--------------:|--------:|----------:|
+| 2 fils contre 1 |     400 |           3 | +172 −62 =166 |  63,7 % | +98 ± 26  |
+| 4 fils contre 1 |     200 |           1 |  +110 −14 =76 |  74,0 % | +182 ± 39 |
+
+Chaque fil de plus rapporte des points, bien plus que ne le laisse penser le
+benchmark à profondeur fixe. Ce sont des matchs de Prime contre lui-même : face
+à d'autres moteurs, l'écart est d'ordinaire moins grand. Le match à 4 fils
+compte moins de parties, jouées une à une pour que chaque moteur ait toujours
+tous ses processeurs (environ une heure vingt), d'où un intervalle plus
+large. Aucune partie n'a été perdue au temps. Seuls quelques coups ont dépassé
+de plus de 0,1 s la limite que s'impose Prime, tous pendant de brefs blocages
+de la machine : 3 sur 48 252 dans le premier match, au même instant dans trois
+parties et pour les deux moteurs ; 2 sur 23 367 dans le second, deux coups de
+suite du moteur à 4 fils (2,8 s au lieu de 0,96 s au plus, puis 1,4 s), entre
+lesquels le moteur à un fil, ralenti lui aussi, n'a atteint que la profondeur
+6.
 
 **Test séquentiel (SPRT).** Pour savoir si une modification fait gagner des
 points, un test séquentiel vaut mieux qu'un nombre fixe de parties : il
@@ -884,7 +988,9 @@ assertions de debug actives. Ils prennent quelques secondes et couvrent :
   lecture, hash différent sur la même entrée, scores de mat ramenés à la
   distance de la racine, politique de remplacement, remplissage, table
   désactivée ; une seconde recherche identique visite plus de deux fois moins
-  de nœuds, et une table vidée oublie tout ;
+  de nœuds, et une table vidée oublie tout ; une entrée abîmée par deux
+  écritures simultanées est ignorée, et 8 fils qui lisent et écrivent sans
+  cesse les mêmes 64 entrées n'y lisent jamais de données mêlées ;
 - **tri des coups** : ordre MVV-LVA, coup de la table en premier, killers
   après les prises et avant les autres coups tranquilles (un killer illégal
   dans la position est ignoré), coups tranquilles par historique, notes
@@ -901,11 +1007,17 @@ assertions de debug actives. Ils prennent quelques secondes et couvrent :
   terminée) ; profondeur interrompue retenue dès que son premier coup est
   cherché ; coup forcé joué tout de suite ; restriction des coups de la
   racine ; budgets de temps de toutes les cadences ;
+- **recherche parallèle** : nombre de fils borné (de 1 à 256) ; à 2, 4 et 8
+  fils, mats en un et en deux trouvés ; à 4 fils, plateau rendu intact et
+  variante légale sur toutes les positions de référence ; limites de
+  profondeur, de nœuds (tous fils comptés) et de temps respectées, arrêt sur
+  ordre venu d'un autre fil ;
 - **protocole UCI**, commande par commande : `position` (coups, FEN, erreurs),
   `go` sous toutes ses formes, `stop`, `isready` pendant une recherche,
   recherche infinie qui attend `stop`, `quit` pendant une recherche,
-  `setoption` (dont `Hash` et `Clear Hash`, différées si une recherche est en
-  cours) et `ucinewgame`, qui vide la table ;
+  `setoption` (dont `Hash`, `Clear Hash` et `Threads`, différées si une
+  recherche est en cours) et `ucinewgame`, qui vide la table ; recherche à
+  4 fils, à profondeur fixe puis infinie, arrêtée par `stop` ;
 - **UCI de bout en bout** (`tests/uci.rs`) : le programme est lancé comme le
   ferait une interface graphique, et piloté par son entrée et sa sortie
   standard (échange initial, courte partie, `stop` et `isready` pendant une
@@ -1022,10 +1134,10 @@ src/
 │   ├── king.rs       sécurité du roi : bouclier de pions, attaques sur sa zone
 │   └── endgame.rs    finales : nulles et finales difficiles (facteur d'échelle), mat d'un roi seul (mop-up)
 ├── search/
-│   ├── mod.rs        approfondissement itératif, alpha-bêta à fenêtre nulle, coup nul, réductions, quiescence, limites et arrêt
-│   ├── tt.rs         table de transposition
+│   ├── mod.rs        approfondissement itératif, alpha-bêta à fenêtre nulle, coup nul, réductions, quiescence, limites et arrêt, fils de recherche (Lazy SMP)
+│   ├── tt.rs         table de transposition, partagée entre les fils sans verrou
 │   ├── ordering.rs   tri des coups (coup de la table, MVV-LVA, killers, historique)
-│   └── tests.rs      tests de la recherche (comparaison au minimax, tactique, limites)
+│   └── tests.rs      tests de la recherche (comparaison au minimax, tactique, limites, plusieurs fils)
 ├── timeman.rs        gestion du temps : budget de chaque coup
 ├── uci.rs            protocole UCI, recherche dans un fil d'exécution à part
 └── openings.rs       positions d'ouverture équilibrées pour les tournois (EPD)
@@ -1108,7 +1220,9 @@ Quelques choix techniques :
   le moteur de recherche en se terminant. `stop` lève un drapeau atomique
   partagé, consulté à chaque nœud ; le temps, plus coûteux à lire, n'est
   consulté que tous les 1024 nœuds. Chaque ligne est écrite d'un bloc et
-  envoyée aussitôt.
+  envoyée aussitôt. Avec plusieurs fils de recherche, ce fil dédié est le fil
+  principal : il lance les fils auxiliaires, et ne donne son coup qu'une fois
+  ceux-ci arrêtés.
 - **Approfondissement itératif.** `go` cherche à la profondeur 1, puis 2, 3…
   pour pouvoir s'arrêter à tout moment avec un coup sûr. Chaque profondeur
   profite des précédentes : à la racine, le meilleur coup de la profondeur
@@ -1203,6 +1317,37 @@ Quelques choix techniques :
   `target/tournament/`. L'arbre de travail est compilé puis copié, pour
   qu'une compilation lancée pendant un match ne remplace pas l'exécutable en
   cours d'utilisation.
+- **Lazy SMP.** Pour chercher sur plusieurs fils, on peut se partager l'arbre,
+  chaque fil prenant une partie des coups d'un même nœud, au prix d'une
+  synchronisation délicate. Prime fait plus simple, comme Stockfish et la
+  plupart des moteurs actuels : tous les fils cherchent la même position,
+  chacun par approfondissement itératif, avec ses propres killers, son
+  historique et sa variante principale, et ils ne partagent que la table de
+  transposition. Le travail n'est pas réparti : un fil qui a fini de chercher
+  une position y laisse son résultat, qu'un autre trouve au lieu de la
+  chercher à son tour. Les fils s'écartent vite les uns des autres (résultats
+  arrivés dans la table à des moments différents, killers et historique
+  différents) et examinent des coups différents en même temps. Le fil
+  principal décide seul : il surveille le temps et la limite de nœuds, envoie
+  les lignes `info`, donne le coup et arrête les fils auxiliaires. Ceux-ci
+  publient leur nombre de nœuds tous les 1024 nœuds, chacun sur sa propre
+  ligne de cache, pour ne pas ralentir les autres.
+- **Table sans verrou.** Une entrée est faite de deux mots de 64 bits
+  atomiques : les données (coup, score, profondeur, nature et génération) et
+  le hash combiné aux données par un « ou exclusif » (technique de Robert
+  Hyatt). Deux fils qui écrivent la même entrée en même temps peuvent y
+  laisser le hash de l'un et les données de l'autre ; le hash reconstitué ne
+  correspond alors à aucune des deux positions, et l'entrée est ignorée,
+  comme une entrée vide. Une lecture ne rend donc jamais des données mêlées,
+  et aucun fil n'attend jamais un autre. Les accès atomiques « relâchés » ne
+  coûtent pas plus cher, sur x86-64, que des accès ordinaires : lancés en
+  alternance, trois fois chacun, les benchmarks de recherche de la v0.7 et de
+  la v0.8 (un seul fil) durent tous deux de 2,55 à 2,67 s.
+- **Pas de profondeurs décalées.** Une variante répandue fait sauter des
+  profondeurs aux fils auxiliaires, pour qu'ils ne cherchent pas tous la même
+  au même moment. Essayée avec les tables d'une ancienne version de
+  Stockfish, elle accélérait le benchmark à profondeur fixe, mais n'allait pas
+  plus loin en 2 s par position, à 2 comme à 4 fils : elle n'a pas été gardée.
 - **Prête pour la suite.** Les coups tiennent sur 16 bits (entrées de table
   compactes) et le moteur de recherche (`Searcher`) conserve sa table d'une
   recherche à l'autre.
@@ -1217,7 +1362,7 @@ Quelques choix techniques :
 | v0.4 | approfondissement itératif, tri des coups (MVV-LVA), table de transposition, recherche de quiescence |
 | v0.5 | coups killers, historique, réductions des coups tardifs, coup nul |
 | v0.6 | évaluation raffinée : structure de pions, pions passés, mobilité, sécurité du roi, finales |
-| **v0.7** | tournois automatisés avec cutechess-cli : matchs entre versions, SPRT, livre d'ouvertures (**cette version**) |
-| v0.8 | recherche multithread |
+| v0.7 | tournois automatisés avec cutechess-cli : matchs entre versions, SPRT, livre d'ouvertures |
+| **v0.8** | recherche multithread (Lazy SMP), table de transposition partagée sans verrou, option `Threads` (**cette version**) |
 | v0.9 | réseau NNUE fait maison : parties de Prime contre lui-même, entraînement en Rust, réseau intégré à l'exécutable |
 | v1.0 | finitions : licence, documentation, version publiable |

@@ -28,9 +28,12 @@ Options:
                         twice, colours reversed
   -t, --tc TC           time control, in seconds per game + increment per move
                         (default 10+0.1)
-  -c, --concurrency N   games played at the same time (default: processors - 1)
+  -c, --concurrency N   games played at the same time (default: processors - 1,
+                        divided by the largest number of threads)
   -o, --openings FILE   EPD opening book (default tournament/openings.epd)
       --hash MB         hash table size of each engine (default 16)
+      --threads N[,M]   search threads of engine1 and engine2 (default 1;
+                        N for both if M is not given)
       --sprt E0,E1      sequential probability ratio test: stop as soon as the
                         games tell "engine1 is at most E0 Elo stronger" (H0)
                         from "at least E1 Elo stronger" (H1), with 5 % error
@@ -80,6 +83,7 @@ tc=10+0.1
 concurrency=
 book=$script_dir/openings.epd
 hash=16
+threads=1
 sprt=
 engines=()
 
@@ -89,7 +93,7 @@ while (($#)); do
             usage
             exit 0
             ;;
-        -g | --games | -t | --tc | -c | --concurrency | -o | --openings | --hash | --sprt)
+        -g | --games | -t | --tc | -c | --concurrency | -o | --openings | --hash | --threads | --sprt)
             (($# >= 2)) || die "option $1 needs a value"
             case $1 in
                 -g | --games) games=$2 ;;
@@ -97,6 +101,7 @@ while (($#)); do
                 -c | --concurrency) concurrency=$2 ;;
                 -o | --openings) book=$2 ;;
                 --hash) hash=$2 ;;
+                --threads) threads=$2 ;;
                 --sprt) sprt=$2 ;;
             esac
             shift 2
@@ -115,11 +120,21 @@ done
 }
 [[ $games =~ ^[0-9]+$ ]] && ((games >= 2)) || die "--games: expected a number of games, at least 2"
 [[ $hash =~ ^[0-9]+$ ]] && ((hash >= 1)) || die "--hash: expected a size in MB"
+[[ $threads =~ ^[0-9]+(,[0-9]+)?$ ]] || die "--threads: expected N or N,M, for example 4,1"
+threads1=${threads%,*}
+threads2=${threads#*,}
+((threads1 >= 1 && threads1 <= 256 && threads2 >= 1 && threads2 <= 256)) ||
+    die "--threads: from 1 to 256 threads per engine"
 [[ -z $sprt || $sprt =~ ^-?[0-9.]+,-?[0-9.]+$ ]] || die "--sprt: expected E0,E1, for example 0,10"
 [[ -f $book ]] || die "opening book not found: $book"
 if [[ -z $concurrency ]]; then
+    # Un processeur reste libre pour le système et l'arbitre ; une partie
+    # occupe au plus autant de processeurs que son moteur le plus gourmand
+    # (les deux moteurs ne réfléchissent jamais en même temps).
     processors=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
-    concurrency=$((processors > 1 ? processors - 1 : 1))
+    most_threads=$((threads1 > threads2 ? threads1 : threads2))
+    concurrency=$(((processors - 1) / most_threads))
+    ((concurrency >= 1)) || concurrency=1
 fi
 [[ $concurrency =~ ^[0-9]+$ ]] && ((concurrency >= 1)) || die "--concurrency: expected a number of games"
 # Les ouvertures sont jouées par paires.
@@ -170,6 +185,9 @@ name1=$engine_name
 resolve_engine "${engines[1]}"
 bin2=$engine_bin
 name2=$engine_name
+# Le nombre de fils fait partie du nom du joueur : « v0.8.0-t4 ».
+((threads1 == 1)) || name1=$name1-t$threads1
+((threads2 == 1)) || name2=$name2-t$threads2
 # cutechess-cli identifie les joueurs par leur nom.
 [[ $name1 != "$name2" ]] || name2=$name2-2
 
@@ -178,9 +196,18 @@ base=$script_dir/results/$(date +%Y%m%d-%H%M%S)_$(file_safe "$name1")_vs_$(file_
 pgn=$base.pgn
 log=$base.log
 
+# L'option Threads n'est envoyée qu'au-delà d'un fil : les versions
+# antérieures à la v0.8 ne la connaissent pas.
+engine1=(-engine "cmd=$bin1" "name=$name1")
+((threads1 == 1)) || engine1+=("option.Threads=$threads1")
+engine2=(-engine "cmd=$bin2" "name=$name2")
+((threads2 == 1)) || engine2+=("option.Threads=$threads2")
+threads_note=
+((threads1 == 1 && threads2 == 1)) || threads_note=", threads $threads1 vs $threads2"
+
 args=(
-    -engine "cmd=$bin1" "name=$name1"
-    -engine "cmd=$bin2" "name=$name2"
+    "${engine1[@]}"
+    "${engine2[@]}"
     -each proto=uci "tc=$tc" "option.Hash=$hash"
     -openings "file=$(native_path "$book")" format=epd order=random
     -repeat -games 2 -rounds $((games / 2))
@@ -203,7 +230,7 @@ fi
 
 cat <<EOF
 Match:        $name1 vs $name2
-Games:        $games at $tc, $concurrency at a time, hash $hash MB${sprt:+, SPRT [$sprt]}
+Games:        $games at $tc, $concurrency at a time, hash $hash MB$threads_note${sprt:+, SPRT [$sprt]}
 Openings:     $book ($(grep -c . "$book") positions)
 Results:      $pgn
 EOF

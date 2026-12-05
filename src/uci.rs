@@ -24,6 +24,8 @@
 //! Options :
 //! - `Hash` : taille de la table de transposition, en mégaoctets ;
 //! - `Clear Hash` : vide la table de transposition ;
+//! - `Threads` : nombre de fils de recherche (voir la recherche parallèle
+//!   dans [`crate::search`]) ;
 //! - `Move Overhead` : le temps (en millisecondes) réservé à chaque coup pour
 //!   la latence entre le moteur et l'interface.
 
@@ -35,7 +37,7 @@ use std::time::Duration;
 
 use crate::board::Board;
 use crate::search::tt::{DEFAULT_HASH_MB, MAX_HASH_MB};
-use crate::search::{Limits, SearchResult, Searcher, MAX_DEPTH};
+use crate::search::{Limits, SearchResult, Searcher, MAX_DEPTH, MAX_THREADS};
 use crate::timeman::{clock_budget, movetime_budget};
 use crate::types::Color;
 use crate::{ENGINE_AUTHOR, ENGINE_NAME, ENGINE_VERSION};
@@ -189,6 +191,8 @@ pub struct UciEngine<W: Write + Send + 'static> {
     applied_hash_mb: usize,
     /// Vider la table dès que le moteur de recherche est disponible.
     clear_hash_pending: bool,
+    /// Nombre de fils de recherche demandé (option `Threads`).
+    threads: usize,
     /// Moteur de recherche au repos ; pendant une recherche, il est prêté au
     /// fil de recherche, qui le rend en se terminant.
     searcher: Option<Searcher>,
@@ -207,6 +211,7 @@ impl<W: Write + Send + 'static> UciEngine<W> {
             hash_mb: DEFAULT_HASH_MB,
             applied_hash_mb: DEFAULT_HASH_MB,
             clear_hash_pending: false,
+            threads: 1,
             stop: searcher.stop_flag(),
             searcher: Some(searcher),
             search: None,
@@ -227,7 +232,7 @@ impl<W: Write + Send + 'static> UciEngine<W> {
                 self.stop_search();
                 self.board = Board::startpos();
                 self.clear_hash_pending = true;
-                self.apply_hash_options();
+                self.apply_pending_options();
             }
             "position" => self.cmd_position(args),
             "go" => self.cmd_go(args),
@@ -266,6 +271,9 @@ impl<W: Write + Send + 'static> UciEngine<W> {
         ));
         self.send("option name Clear Hash type button");
         self.send(&format!(
+            "option name Threads type spin default 1 min 1 max {MAX_THREADS}"
+        ));
+        self.send(&format!(
             "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD} min 0 max {MAX_MOVE_OVERHEAD}"
         ));
         self.send("uciok");
@@ -295,7 +303,7 @@ impl<W: Write + Send + 'static> UciEngine<W> {
             match value.and_then(|value| value.parse::<usize>().ok()) {
                 Some(mb) if (1..=MAX_HASH_MB).contains(&mb) => {
                     self.hash_mb = mb;
-                    self.apply_hash_options();
+                    self.apply_pending_options();
                 }
                 _ => self.send(&format!(
                     "info string invalid value for Hash (1 to {MAX_HASH_MB} MB)"
@@ -303,19 +311,30 @@ impl<W: Write + Send + 'static> UciEngine<W> {
             }
         } else if name.eq_ignore_ascii_case("Clear Hash") {
             self.clear_hash_pending = true;
-            self.apply_hash_options();
+            self.apply_pending_options();
+        } else if name.eq_ignore_ascii_case("Threads") {
+            match value.and_then(|value| value.parse::<usize>().ok()) {
+                Some(threads) if (1..=MAX_THREADS).contains(&threads) => {
+                    self.threads = threads;
+                    self.apply_pending_options();
+                }
+                _ => self.send(&format!(
+                    "info string invalid value for Threads (1 to {MAX_THREADS})"
+                )),
+            }
         } else {
             self.send(&format!("info string unknown option: {name}"));
         }
     }
 
-    /// Applique les options de la table de transposition au moteur de
-    /// recherche. Pendant une recherche (ce que la norme UCI ne prévoit pas),
-    /// elles attendent qu'elle se termine.
-    fn apply_hash_options(&mut self) {
+    /// Applique au moteur de recherche les options de la table de
+    /// transposition et le nombre de fils. Pendant une recherche (ce que la
+    /// norme UCI ne prévoit pas), elles attendent qu'elle se termine.
+    fn apply_pending_options(&mut self) {
         let Some(searcher) = self.searcher.as_mut() else {
             return;
         };
+        searcher.set_threads(self.threads);
         let mut error = None;
         if self.hash_mb != self.applied_hash_mb {
             match searcher.resize_hash(self.hash_mb) {
@@ -484,7 +503,7 @@ impl<W: Write + Send + 'static> UciEngine<W> {
             }
         };
         self.searcher = Some(searcher);
-        self.apply_hash_options();
+        self.apply_pending_options();
     }
 }
 
@@ -579,6 +598,7 @@ mod tests {
                 format!("id author {ENGINE_AUTHOR}"),
                 "option name Hash type spin default 16 min 1 max 4096".to_string(),
                 "option name Clear Hash type button".to_string(),
+                "option name Threads type spin default 1 min 1 max 256".to_string(),
                 "option name Move Overhead type spin default 30 min 0 max 5000".to_string(),
                 "uciok".to_string(),
             ]
@@ -783,13 +803,13 @@ mod tests {
         assert!(output.text().is_empty());
 
         engine.handle("setoption name Move Overhead value -5");
-        engine.handle("setoption name Threads value 4");
+        engine.handle("setoption name Ponder value true");
         engine.handle("setoption Hash");
         assert_eq!(
             output.lines(),
             [
                 "info string invalid value for Move Overhead (0 to 5000 ms)",
-                "info string unknown option: Threads",
+                "info string unknown option: Ponder",
                 "info string expected: setoption name <name> [value <value>]",
             ]
         );
@@ -844,6 +864,68 @@ mod tests {
         assert!(engine.searcher.is_none());
         engine.handle("stop");
         assert_eq!(hash_entries(&engine), 2 * 65_536);
+    }
+
+    fn threads(engine: &UciEngine<Output>) -> usize {
+        engine.searcher.as_ref().unwrap().threads()
+    }
+
+    #[test]
+    fn setoption_threads() {
+        let (mut engine, output) = engine();
+        assert_eq!(threads(&engine), 1);
+        engine.handle("setoption name Threads value 4");
+        assert_eq!(threads(&engine), 4);
+        engine.handle("setoption name threads value 256");
+        assert_eq!(threads(&engine), 256);
+        assert!(output.text().is_empty());
+        for bad in ["0", "257", "-1", "two"] {
+            engine.handle(&format!("setoption name Threads value {bad}"));
+        }
+        engine.handle("setoption name Threads");
+        assert_eq!(
+            output.lines(),
+            vec!["info string invalid value for Threads (1 to 256)"; 5]
+        );
+        assert_eq!(threads(&engine), 256);
+
+        // Pendant une recherche, le changement attend qu'elle se termine.
+        engine.handle("go infinite");
+        engine.handle("setoption name Threads value 3");
+        assert!(engine.searcher.is_none());
+        engine.handle("stop");
+        assert_eq!(threads(&engine), 3);
+    }
+
+    #[test]
+    fn several_threads_search_and_answer() {
+        let (mut engine, output) = engine();
+        engine.handle("setoption name Threads value 4");
+        engine.handle("position startpos moves e2e4 e7e5");
+        engine.handle("go depth 8");
+        engine.finish();
+        let lines = output.lines();
+        let depths: Vec<&str> = lines
+            .iter()
+            .filter_map(|line| line.strip_prefix("info depth "))
+            .map(|rest| rest.split_whitespace().next().unwrap())
+            .collect();
+        assert_eq!(depths, ["1", "2", "3", "4", "5", "6", "7", "8"]);
+        let mut board = Board::startpos();
+        for mv in ["e2e4", "e7e5"] {
+            board.make_move(board.parse_uci_move(mv).unwrap());
+        }
+        let best = bestmove(&lines);
+        assert!(board.parse_uci_move(&best).is_some(), "{best}");
+
+        // Arrêtée en pleine recherche, elle répond aussitôt.
+        output.clear();
+        engine.handle("go infinite");
+        thread::sleep(Duration::from_millis(50));
+        let start = Instant::now();
+        engine.handle("stop");
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(bestmove(&output.lines()).len() >= 4);
     }
 
     #[test]
