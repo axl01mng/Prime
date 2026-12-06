@@ -23,6 +23,9 @@
 //! | [`book`]     | livres d'ouvertures : livre intégré, format Polyglot ([`book::polyglot`]) |
 //! | [`timeman`]  | gestion du temps : budget de chaque coup                   |
 //! | [`uci`]      | protocole UCI, recherche dans un fil d'exécution à part    |
+//! | [`play`]     | partie contre Prime pour la page web : coups, notation, fin de partie, coup de Prime |
+//! | `web`        | interface du module WebAssembly avec la page web (navigateur seulement) |
+//! | [`clock`]    | horloge de la recherche (celle de la page, dans le navigateur) |
 //! | [`openings`] | positions d'ouverture équilibrées pour les tournois        |
 //! | [`rng`]      | générateur pseudo-aléatoire reproductible                  |
 
@@ -30,12 +33,14 @@ pub mod attacks;
 pub mod bitboard;
 pub mod board;
 pub mod book;
+pub mod clock;
 pub mod eval;
 pub mod movegen;
 pub mod moves;
 pub mod nnue;
 pub mod openings;
 pub mod perft;
+pub mod play;
 pub mod rng;
 pub mod san;
 pub mod search;
@@ -44,6 +49,8 @@ pub mod syzygy;
 pub mod timeman;
 pub mod types;
 pub mod uci;
+#[cfg(target_arch = "wasm32")]
+pub mod web;
 pub mod zobrist;
 
 /// Nom du moteur, annoncé par la commande UCI `uci`.

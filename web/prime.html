@@ -1,0 +1,1316 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Prime · jouer contre le moteur d'échecs</title>
+<meta name="description" content="Joue aux échecs contre Prime, un moteur d'échecs libre écrit en Rust, qui tourne dans ton navigateur.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 2 2'%3E%3Crect width='2' height='2' fill='%23e6ebef'/%3E%3Cpath d='M0 0h1v1H0zM1 1h1v1H1z' fill='%2387a0b3'/%3E%3C/svg%3E">
+<!--
+  Modèle de la page de Prime pour le navigateur. web/build.sh y insère le
+  moteur (le module WebAssembly, en base64, à la place de la ligne
+  @PRIME_WASM@) et écrit la page complète dans target/web/prime.html : un seul
+  fichier, qui s'ouvre directement, sans serveur.
+
+  Le moteur tourne dans un « worker » (voir #worker-source) : une recherche
+  ne fige pas la page. Il se pilote par les commandes texte du module play
+  (src/play.rs), qui répondent en JSON ; l'interface avec le module
+  WebAssembly est décrite dans src/web.rs.
+-->
+<style>
+  :root {
+    --bg: #f2f4f7;
+    --panel: #ffffff;
+    --text: #1b2027;
+    --muted: #5d6671;
+    --line: #dfe3e8;
+    --button: #eef1f4;
+    --button-hover: #e2e7ec;
+    --accent: #2c6bdc;
+    --light: #e6ebef;
+    --dark: #87a0b3;
+    --shadow: 0 10px 30px rgba(20, 30, 45, .16);
+    --piece-font: "Segoe UI Symbol", "Noto Sans Symbols 2", "Noto Sans Symbols", "DejaVu Sans", "Apple Symbols", "Arial Unicode MS", sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111418;
+      --panel: #1a1e24;
+      --text: #e6e9ed;
+      --muted: #9aa3ad;
+      --line: #2a3038;
+      --button: #242a31;
+      --button-hover: #2d343c;
+      --accent: #5a8ef0;
+      --light: #cdd6de;
+      --dark: #7590a5;
+      --shadow: 0 10px 30px rgba(0, 0, 0, .45);
+    }
+  }
+
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    -webkit-text-size-adjust: 100%;
+  }
+  .app { max-width: 1080px; margin: 0 auto; padding: 18px 16px 26px; }
+
+  header { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 12px; row-gap: 2px; margin-bottom: 14px; }
+  h1 { margin: 0; font-size: 1.45rem; letter-spacing: -.01em; }
+  .tagline { margin: 0; color: var(--muted); }
+
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 22px; align-items: start; }
+  .play {
+    display: grid;
+    gap: 8px;
+    width: 100%;
+    max-width: min(640px, calc(100vh - 190px));
+    max-width: min(640px, calc(100svh - 190px));
+    min-width: 260px;
+    justify-self: center;
+  }
+  @media (max-width: 860px) {
+    .layout { grid-template-columns: minmax(0, 1fr); }
+    .play { max-width: 640px; min-width: 0; }
+  }
+
+  /* Joueurs, au-dessus et au-dessous de l'échiquier. */
+  .card { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 2px; }
+  .card .dot { flex: none; width: 13px; height: 13px; border-radius: 50%; border: 1.5px solid var(--muted); }
+  .card .dot.white { background: #fff; }
+  .card .dot.black { background: #1b2027; }
+  .card .who { font-weight: 650; }
+  .card .sub { color: var(--muted); font-size: .88rem; }
+  .card .material { margin-left: auto; display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: .88rem; font-variant-numeric: tabular-nums; }
+  .card .material .won { font-family: var(--piece-font); font-size: 1.15rem; letter-spacing: -.15em; padding-right: .15em; }
+  .card.thinking .who::after {
+    content: "";
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    margin-left: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+    vertical-align: middle;
+    animation: pulse 1s ease-in-out infinite;
+  }
+  @keyframes pulse { 50% { opacity: .2; } }
+
+  /* Échiquier. */
+  .board-wrap { position: relative; }
+  .board {
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    width: 100%;
+    aspect-ratio: 1;
+    border-radius: 6px;
+    overflow: hidden;
+    box-shadow: var(--shadow);
+    container-type: inline-size;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .sq {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    aspect-ratio: 1;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: var(--square);
+    color: inherit;
+    font: inherit;
+    cursor: default;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .sq.light { --square: var(--light); --ink: var(--dark); }
+  .sq.dark { --square: var(--dark); --ink: var(--light); }
+  .sq:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px; z-index: 4; }
+  .sq::before, .sq::after { content: ""; position: absolute; pointer-events: none; }
+  .sq::before { inset: 0; }
+  .sq.last::before { background: rgba(255, 204, 51, .45); }
+  .sq.selected::before { background: rgba(58, 120, 240, .42); }
+  .sq.check::before { background: radial-gradient(circle, rgba(232, 40, 40, .95) 0%, rgba(232, 40, 40, .55) 38%, rgba(232, 40, 40, 0) 72%); }
+  .sq.target::after { z-index: 2; width: 30%; height: 30%; border-radius: 50%; background: rgba(20, 30, 48, .26); }
+  .sq.target.capture::after { width: 100%; height: 100%; border-radius: 0; background: radial-gradient(circle, transparent 0 64%, rgba(20, 30, 48, .3) 65%); }
+  .sq.target.drop::after, .sq.target.capture.drop::after { width: 100%; height: 100%; border-radius: 0; background: rgba(255, 255, 255, .25); box-shadow: inset 0 0 0 4px rgba(255, 255, 255, .7); }
+  .sq.target { cursor: pointer; }
+  @media (hover: hover) {
+    .sq.target:hover::after { width: 100%; height: 100%; border-radius: 0; background: rgba(20, 30, 48, .18); }
+  }
+  .coord { position: absolute; z-index: 1; color: var(--ink); font: 650 2.3cqw/1 system-ui, sans-serif; pointer-events: none; }
+  .coord.file { right: .5cqw; bottom: .4cqw; }
+  .coord.rank { left: .5cqw; top: .5cqw; }
+
+  .piece {
+    position: relative;
+    z-index: 1;
+    font-family: var(--piece-font);
+    font-size: min(8vw, 58px);
+    font-size: 11.4cqw;
+    line-height: 1;
+    pointer-events: none;
+  }
+  .piece.white { color: #fdfdfd; -webkit-text-stroke: .05em #20242a; paint-order: stroke fill; }
+  .piece.black { color: #191c21; }
+  .piece.moving { z-index: 3; }
+  .piece.lifted { opacity: .25; }
+  .ghost { position: fixed; left: 0; top: 0; z-index: 100; font-size: 54px; filter: drop-shadow(0 6px 8px rgba(0, 0, 0, .3)); }
+
+  .overlay { position: absolute; inset: 0; display: grid; place-items: center; padding: 24px; border-radius: 6px; background: rgba(15, 20, 28, .42); }
+  .overlay-card { max-width: 360px; padding: 16px 20px; border-radius: 12px; background: var(--panel); box-shadow: var(--shadow); text-align: center; }
+  .promotion-card p { margin: 0 0 10px; font-weight: 650; }
+  .choices { display: flex; gap: 8px; }
+  .choices button { width: 62px; height: 62px; border: 1px solid var(--line); border-radius: 10px; background: var(--light); cursor: pointer; }
+  .choices button:hover { background: var(--dark); }
+  .choices .piece { font-size: 44px; }
+
+  /* Panneau. */
+  .panel { display: grid; gap: 14px; padding: 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); }
+  .status { font-size: 1.12rem; font-weight: 650; line-height: 1.3; }
+  .detail { min-height: 1.35em; margin-top: 3px; color: var(--muted); font-size: .88rem; font-variant-numeric: tabular-nums; }
+  .actions { display: grid; grid-template-columns: 1.5fr 1fr 1fr; gap: 8px; }
+  .btn {
+    padding: 9px 8px;
+    white-space: nowrap;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: var(--button);
+    color: var(--text);
+    font: inherit;
+    font-size: .9rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .btn:hover:not(:disabled) { background: var(--button-hover); }
+  .btn:disabled { opacity: .45; cursor: default; }
+  .btn.primary { border-color: var(--accent); background: var(--accent); color: #fff; }
+  .btn.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
+  .btn:focus-visible, .segmented input:focus-visible + label, input[type=range]:focus-visible, input[type=checkbox]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .settings { display: grid; gap: 12px; padding-top: 14px; border-top: 1px solid var(--line); }
+  .setting { display: grid; gap: 6px; }
+  .setting .label { display: flex; justify-content: space-between; gap: 8px; color: var(--muted); font-size: .78rem; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; }
+  .setting .label output { color: var(--text); letter-spacing: 0; text-transform: none; font-size: .86rem; font-variant-numeric: tabular-nums; }
+  .hint { margin: 0; color: var(--muted); font-size: .8rem; }
+  .segmented { position: relative; display: grid; grid-auto-columns: 1fr; grid-auto-flow: column; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 9px; background: var(--button); }
+  .segmented input { position: absolute; opacity: 0; pointer-events: none; }
+  .segmented label { padding: 5px 4px; border-radius: 7px; font-size: .86rem; font-weight: 600; text-align: center; white-space: nowrap; cursor: pointer; }
+  .segmented input:checked + label { background: var(--panel); box-shadow: 0 1px 3px rgba(0, 0, 0, .14); }
+  input[type=range] { width: 100%; margin: 2px 0; accent-color: var(--accent); }
+  .toggle { display: flex; align-items: center; gap: 8px; font-size: .92rem; cursor: pointer; }
+  .toggle input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+
+  .moves {
+    display: grid;
+    grid-template-columns: 2.6em 1fr 1fr;
+    align-content: start;
+    max-height: 230px;
+    min-height: 64px;
+    overflow-y: auto;
+    padding: 4px 0;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    font-variant-numeric: tabular-nums;
+  }
+  .moves .num { padding: 2px 0 2px 10px; color: var(--muted); }
+  .moves .mv { padding: 2px 8px; border-radius: 5px; }
+  .moves .mv.current { background: rgba(58, 120, 240, .16); font-weight: 650; }
+  .moves .empty, .moves .result { grid-column: 1 / -1; padding: 6px 10px; color: var(--muted); text-align: center; }
+  .moves .result { color: var(--text); font-weight: 650; }
+  .export { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .export .btn { padding: 7px 8px; font-size: .82rem; }
+
+  footer { margin-top: 22px; color: var(--muted); font-size: .82rem; text-align: center; }
+  footer a { color: inherit; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .card.thinking .who::after { animation: none; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <h1>Prime</h1>
+    <p class="tagline">Joue aux échecs contre un moteur qui calcule dans ton navigateur.</p>
+  </header>
+
+  <main class="layout">
+    <section class="play" aria-label="Partie">
+      <div class="card" id="card-top"><span class="dot"></span><span class="who"></span><span class="sub"></span><span class="material"></span></div>
+      <div class="board-wrap">
+        <div class="board" id="board" role="group" aria-label="Échiquier"></div>
+        <div class="overlay" id="overlay"><div class="overlay-card" id="overlay-text">Chargement de Prime…</div></div>
+        <div class="overlay" id="promotion" hidden>
+          <div class="overlay-card promotion-card" role="dialog" aria-label="Promotion">
+            <p>Promouvoir le pion en</p>
+            <div class="choices" id="choices"></div>
+          </div>
+        </div>
+      </div>
+      <div class="card" id="card-bottom"><span class="dot"></span><span class="who"></span><span class="sub"></span><span class="material"></span></div>
+    </section>
+
+    <aside class="panel">
+      <div>
+        <div class="status" id="status" aria-live="polite">Chargement de Prime…</div>
+        <div class="detail" id="detail"></div>
+      </div>
+
+      <div class="actions">
+        <button class="btn primary" id="new" type="button">Nouvelle partie</button>
+        <button class="btn" id="undo" type="button" title="Reprendre ton dernier coup">Reprendre</button>
+        <button class="btn" id="flip" type="button" title="Retourner l'échiquier">Retourner</button>
+      </div>
+
+      <div class="settings">
+        <div class="setting">
+          <div class="label"><span>Tu joues</span></div>
+          <div class="segmented" role="radiogroup" aria-label="Tu joues">
+            <input type="radio" name="side" id="side-white" value="white"><label for="side-white">Blancs</label>
+            <input type="radio" name="side" id="side-black" value="black"><label for="side-black">Noirs</label>
+            <input type="radio" name="side" id="side-random" value="random"><label for="side-random">Au hasard</label>
+          </div>
+          <p class="hint" id="side-hint" hidden>Pour la prochaine partie.</p>
+        </div>
+        <div class="setting">
+          <div class="label"><label for="level">Niveau de Prime</label><output id="level-out" for="level"></output></div>
+          <input type="range" id="level" min="0" max="20" step="1">
+        </div>
+        <div class="setting">
+          <div class="label"><span>Réflexion par coup</span></div>
+          <div class="segmented" role="radiogroup" aria-label="Réflexion par coup">
+            <input type="radio" name="time" id="time-500" value="500"><label for="time-500">0,5 s</label>
+            <input type="radio" name="time" id="time-1000" value="1000"><label for="time-1000">1 s</label>
+            <input type="radio" name="time" id="time-2000" value="2000"><label for="time-2000">2 s</label>
+            <input type="radio" name="time" id="time-5000" value="5000"><label for="time-5000">5 s</label>
+            <input type="radio" name="time" id="time-10000" value="10000"><label for="time-10000">10 s</label>
+          </div>
+        </div>
+        <label class="toggle"><input type="checkbox" id="book"> Livre d'ouvertures</label>
+      </div>
+
+      <div class="moves" id="moves" aria-label="Coups joués"></div>
+
+      <div class="export">
+        <button class="btn" id="copy-pgn" type="button" title="Les coups de la partie, au format PGN">Copier la partie</button>
+        <button class="btn" id="copy-fen" type="button" title="La position actuelle, au format FEN">Copier la position</button>
+      </div>
+    </aside>
+  </main>
+
+  <footer>
+    Prime <span id="version"></span> · moteur d'échecs libre (GPLv3) écrit en Rust ·
+    il calcule dans ton navigateur (WebAssembly), sans serveur ·
+    <a href="https://github.com/axl01mng/Prime">code source</a>
+  </footer>
+</div>
+
+<!-- Le moteur : module WebAssembly en base64, inséré par web/build.sh. -->
+<script id="prime-wasm" type="application/octet-stream">
+@PRIME_WASM@
+</script>
+
+<!-- Le fil du moteur, lancé depuis un Blob (la page marche aussi en file://). -->
+<script id="worker-source" type="text/plain">
+'use strict';
+
+let wasm = null;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const read = (pointer, length) => decoder.decode(new Uint8Array(wasm.memory.buffer, pointer, length));
+
+self.onmessage = async ({ data }) => {
+  if (data.type === 'init') {
+    try {
+      const { instance } = await WebAssembly.instantiate(data.wasm, {
+        env: {
+          prime_now: () => performance.now(),
+          prime_info: (pointer, length) => self.postMessage({ type: 'info', text: read(pointer, length) }),
+        },
+      });
+      wasm = instance.exports;
+      self.postMessage({ type: 'ready' });
+    } catch (error) {
+      self.postMessage({ type: 'failed', error: String(error) });
+    }
+    return;
+  }
+  try {
+    const bytes = encoder.encode(data.text);
+    // L'adresse d'abord : l'appel peut agrandir la mémoire, ce qui
+    // invaliderait une vue créée avant.
+    const pointer = wasm.prime_input(bytes.length);
+    new Uint8Array(wasm.memory.buffer, pointer, bytes.length).set(bytes);
+    const length = wasm.prime_command(bytes.length);
+    const reply = JSON.parse(read(wasm.prime_output(), length));
+    self.postMessage({ type: 'reply', id: data.id, reply });
+  } catch (error) {
+    // Une panique du moteur arrête le module : il faut le relancer.
+    self.postMessage({ type: 'crash', id: data.id, error: String(error) });
+  }
+};
+</script>
+
+<script>
+'use strict';
+
+const FILES = 'abcdefgh';
+const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+// Sélecteur de variante : le glyphe texte, pas l'émoji.
+const TEXT = '︎';
+const GLYPHS = { k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟' };
+const NAMES = { k: 'roi', q: 'dame', r: 'tour', b: 'fou', n: 'cavalier', p: 'pion' };
+const FEMININE = 'qr';
+const VALUES = { q: 9, r: 5, b: 3, n: 3, p: 1 };
+const FIGURINES = { K: '♔', Q: '♕', R: '♖', B: '♗', N: '♘' };
+const TIMES = [500, 1000, 2000, 5000, 10000];
+// Délai minimal avant d'afficher la réponse de Prime : un coup instantané
+// (livre, niveau faible) passerait inaperçu.
+const MIN_REPLY_MS = 350;
+const STORAGE_KEY = 'prime-web';
+// Espaces insécables : fine avant ! et ?, normale avant :.
+const THIN = ' ';
+const NBSP = ' ';
+
+const $ = (id) => document.getElementById(id);
+const other = (color) => (color === 'white' ? 'black' : 'white');
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const randomSeed = () => crypto.getRandomValues(new Uint32Array(1))[0];
+const fileOf = (square) => FILES.indexOf(square[0]);
+const fan = (san) => san.replace(/[KQRBN]/g, (letter) => FIGURINES[letter] + TEXT);
+// Camp qui a joué le coup d'indice `index` : les parties partent de la
+// position initiale.
+const moverOf = (index) => (index % 2 === 0 ? 'white' : 'black');
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+
+// Réglages, gardés d'une visite à l'autre avec la partie en cours.
+const settings = { side: 'white', level: 10, time: 1000, book: true };
+
+const view = {
+  engine: null,
+  about: null,       // version et force des niveaux (commande about)
+  state: null,       // dernier état de la partie
+  player: 'white',   // camp du joueur
+  sideAtStart: null, // réglage du camp au début de la partie
+  orientation: 'white',
+  selected: null,    // case de la pièce sélectionnée
+  thinking: false,   // Prime cherche son coup
+  generation: 0,     // change à chaque nouvelle partie ou reprise : les réponses d'avant sont ignorées
+  info: null,        // dernière ligne info de la recherche en cours
+  lastPrime: null,   // dernier coup de Prime
+  optimistic: null,  // position affichée en attendant la réponse au coup du joueur
+  optimisticMove: null,
+  fatal: null,       // le moteur n'a pas pu démarrer
+  error: null,
+};
+
+class Cancelled extends Error {}
+
+// Le moteur, dans son fil. command() rend la réponse JSON d'une commande ;
+// restart() abandonne la recherche en cours avec un moteur neuf.
+class Engine {
+  constructor(bytes, onInfo) {
+    this.bytes = bytes;
+    this.onInfo = onInfo;
+    const source = new Blob([$('worker-source').textContent], { type: 'text/javascript' });
+    this.url = URL.createObjectURL(source);
+    this.start();
+  }
+
+  start() {
+    this.pending = new Map();
+    this.next = 1;
+    this.broken = false;
+    this.ready = new Promise((resolve, reject) => { this.started = { resolve, reject }; });
+    this.ready.catch(() => {});
+    this.worker = new Worker(this.url);
+    this.worker.onmessage = ({ data }) => this.receive(data);
+    this.worker.onerror = (event) => {
+      event.preventDefault();
+      this.fail(new Error(event.message || 'le moteur ne répond plus'));
+    };
+    this.worker.postMessage({ type: 'init', wasm: this.bytes });
+  }
+
+  receive(message) {
+    if (message.type === 'ready') {
+      this.started.resolve();
+    } else if (message.type === 'failed') {
+      this.fail(new Error(message.error));
+    } else if (message.type === 'info') {
+      this.onInfo(message.text);
+    } else {
+      const request = this.pending.get(message.id);
+      if (!request) return;
+      this.pending.delete(message.id);
+      if (message.type === 'reply') {
+        request.resolve(message.reply);
+      } else {
+        this.broken = true;
+        request.reject(new Error(`le moteur s'est arrêté (${message.error})`));
+      }
+    }
+  }
+
+  fail(error) {
+    this.broken = true;
+    this.started.reject(error);
+    for (const request of this.pending.values()) request.reject(error);
+    this.pending.clear();
+  }
+
+  async command(text) {
+    await this.ready;
+    return new Promise((resolve, reject) => {
+      const id = this.next++;
+      this.pending.set(id, { resolve, reject });
+      this.worker.postMessage({ type: 'command', id, text });
+    });
+  }
+
+  restart() {
+    this.worker.terminate();
+    for (const request of this.pending.values()) request.reject(new Cancelled('interrompu'));
+    this.pending.clear();
+    this.start();
+  }
+}
+
+// Envoie une commande ; une commande refusée lève une erreur.
+async function send(text) {
+  const reply = await view.engine.command(text);
+  if (reply.error) throw new Error(reply.error);
+  return reply;
+}
+
+// ——— Réglages et partie sauvegardés ———
+
+let savedGame = null;
+
+function loadStorage() {
+  let data;
+  try {
+    data = JSON.parse(localStorage.getItem(STORAGE_KEY)) || {};
+  } catch {
+    return;
+  }
+  const saved = data.settings || {};
+  if (['white', 'black', 'random'].includes(saved.side)) settings.side = saved.side;
+  if (Number.isInteger(saved.level) && saved.level >= 0 && saved.level <= 20) settings.level = saved.level;
+  if (TIMES.includes(saved.time)) settings.time = saved.time;
+  if (typeof saved.book === 'boolean') settings.book = saved.book;
+  const game = data.game;
+  if (game && ['white', 'black'].includes(game.player) && Array.isArray(game.uci)
+      && game.uci.every((move) => /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(move))) {
+    savedGame = game;
+  }
+}
+
+function store() {
+  try {
+    const game = view.state ? { player: view.player, uci: view.state.uci } : null;
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ settings, game }));
+  } catch {
+    // Stockage refusé : la partie ne survivra pas à un rechargement.
+  }
+}
+
+// ——— Position ———
+
+function parseBoard(fen) {
+  const pieces = {};
+  fen.split(' ')[0].split('/').forEach((row, index) => {
+    let file = 0;
+    for (const char of row) {
+      if (char >= '1' && char <= '8') {
+        file += Number(char);
+      } else {
+        const color = char === char.toUpperCase() ? 'white' : 'black';
+        pieces[FILES[file] + (8 - index)] = { color, type: char.toLowerCase() };
+        file += 1;
+      }
+    }
+  });
+  return pieces;
+}
+
+function currentPieces() {
+  return view.optimistic || parseBoard(view.state ? view.state.fen : START_FEN);
+}
+
+// La position après `uci`, pour l'afficher sans attendre le moteur.
+function applyLocal(pieces, uci) {
+  const from = uci.slice(0, 2);
+  const to = uci.slice(2, 4);
+  const piece = pieces[from];
+  const result = { ...pieces };
+  delete result[from];
+  if (piece.type === 'p' && from[0] !== to[0] && !pieces[to]) delete result[to[0] + from[1]];
+  if (piece.type === 'k' && Math.abs(fileOf(from) - fileOf(to)) === 2) {
+    const [rookFrom, rookTo] = castlingRook(from, to);
+    result[rookTo] = result[rookFrom];
+    delete result[rookFrom];
+  }
+  result[to] = uci[4] ? { color: piece.color, type: uci[4] } : piece;
+  return result;
+}
+
+function castlingRook(from, to) {
+  const kingside = fileOf(to) > fileOf(from);
+  return [(kingside ? 'h' : 'a') + from[1], (kingside ? 'f' : 'd') + from[1]];
+}
+
+function kingSquare(pieces, color) {
+  return Object.keys(pieces).find((square) => pieces[square].type === 'k' && pieces[square].color === color);
+}
+
+function targetsOf(from) {
+  return view.state.legal.filter((move) => move.startsWith(from)).map((move) => move.slice(2, 4));
+}
+
+function canMove() {
+  const state = view.state;
+  return Boolean(state) && state.status === 'playing' && state.turn === view.player
+    && !view.thinking && !view.optimistic && !view.fatal && !view.engine.broken && $('promotion').hidden;
+}
+
+// ——— Affichage ———
+
+const squareEls = new Map();
+
+function buildBoard() {
+  const board = $('board');
+  board.textContent = '';
+  squareEls.clear();
+  for (let row = 0; row < 8; row++) {
+    for (let col = 0; col < 8; col++) {
+      const file = view.orientation === 'white' ? col : 7 - col;
+      const rank = view.orientation === 'white' ? 7 - row : row;
+      const name = FILES[file] + (rank + 1);
+      const square = document.createElement('button');
+      square.type = 'button';
+      square.className = `sq ${(file + rank) % 2 ? 'light' : 'dark'}`;
+      square.dataset.square = name;
+      square.dataset.piece = '';
+      if (row === 7) square.append(coordinate('file', FILES[file]));
+      if (col === 0) square.append(coordinate('rank', rank + 1));
+      board.append(square);
+      squareEls.set(name, square);
+    }
+  }
+}
+
+function coordinate(kind, text) {
+  const span = document.createElement('span');
+  span.className = `coord ${kind}`;
+  span.setAttribute('aria-hidden', 'true');
+  span.textContent = text;
+  return span;
+}
+
+function pieceSpan(piece) {
+  const span = document.createElement('span');
+  span.className = `piece ${piece.color}`;
+  span.setAttribute('aria-hidden', 'true');
+  span.textContent = GLYPHS[piece.type] + TEXT;
+  return span;
+}
+
+function render() {
+  renderBoard();
+  renderCards();
+  renderStatus();
+  renderMoves();
+  renderControls();
+}
+
+function renderBoard() {
+  const state = view.state;
+  const pieces = currentPieces();
+  const moves = state ? state.uci : [];
+  const last = view.optimisticMove || moves[moves.length - 1];
+  const lastSquares = last ? [last.slice(0, 2), last.slice(2, 4)] : [];
+  const targets = view.selected && state ? targetsOf(view.selected) : [];
+  const check = state && state.check && !view.optimistic ? kingSquare(pieces, state.turn) : null;
+  for (const [name, square] of squareEls) {
+    const piece = pieces[name];
+    const key = piece ? piece.color[0] + piece.type : '';
+    if (square.dataset.piece !== key) {
+      square.dataset.piece = key;
+      square.querySelector('.piece')?.remove();
+      if (piece) square.prepend(pieceSpan(piece));
+    }
+    const target = targets.includes(name);
+    square.classList.toggle('last', lastSquares.includes(name));
+    square.classList.toggle('selected', name === view.selected);
+    square.classList.toggle('target', target);
+    square.classList.toggle('capture', target && Boolean(piece));
+    square.classList.toggle('check', name === check);
+    let label = name;
+    if (piece) {
+      const feminine = FEMININE.includes(piece.type);
+      const color = piece.color === 'white' ? (feminine ? 'blanche' : 'blanc') : (feminine ? 'noire' : 'noir');
+      label += `, ${NAMES[piece.type]} ${color}`;
+    }
+    square.setAttribute('aria-label', label);
+  }
+}
+
+function renderCards() {
+  fillCard($('card-top'), other(view.orientation));
+  fillCard($('card-bottom'), view.orientation);
+}
+
+function fillCard(card, color) {
+  const prime = color !== view.player;
+  card.querySelector('.dot').className = `dot ${color}`;
+  card.querySelector('.who').textContent = prime ? 'Prime' : 'Toi';
+  card.querySelector('.sub').textContent = prime ? levelText(settings.level) : '';
+  card.classList.toggle('thinking', prime && view.thinking);
+  // Avance matérielle : les pièces gagnées, et l'écart en points.
+  const count = { white: {}, black: {} };
+  for (const piece of Object.values(currentPieces())) {
+    count[piece.color][piece.type] = (count[piece.color][piece.type] || 0) + 1;
+  }
+  let won = '';
+  let points = 0;
+  for (const type of 'qrbnp') {
+    const diff = (count[color][type] || 0) - (count[other(color)][type] || 0);
+    if (diff > 0) won += (GLYPHS[type] + TEXT).repeat(diff);
+    points += diff * VALUES[type];
+  }
+  const material = card.querySelector('.material');
+  material.textContent = '';
+  if (won) {
+    const span = document.createElement('span');
+    span.className = 'won';
+    span.textContent = won;
+    material.append(span);
+  }
+  if (points > 0) material.append(`+${points}`);
+}
+
+function levelText(level) {
+  if (level >= 20) return 'niveau 20 · pleine force';
+  const elo = view.about && view.about.elo[level];
+  return elo ? `niveau ${level} · ≈ ${elo} Elo` : `niveau ${level}`;
+}
+
+function renderLevel() {
+  $('level-out').textContent = levelText(settings.level).replace('niveau ', '');
+}
+
+// Score du point de vue de Prime (« cp 25 », « mate -3 »), à afficher.
+function scoreText(kind, value, primeColor) {
+  if (kind === 'mate') {
+    return value > 0 ? `Prime voit un mat en ${value}` : `Prime se voit mat en ${-value}`;
+  }
+  const white = primeColor === 'white' ? value : -value;
+  const sign = white > 0 ? '+' : white < 0 ? '−' : '';
+  return `éval. ${sign}${(Math.abs(white) / 100).toFixed(2).replace('.', ',')}`;
+}
+
+function onInfo(line) {
+  if (!view.thinking) return;
+  const depth = /(?:^|\s)depth (\d+)/.exec(line);
+  const score = /\sscore (cp|mate) (-?\d+)/.exec(line);
+  const nps = /\snps (\d+)/.exec(line);
+  view.info = {
+    depth: depth ? Number(depth[1]) : null,
+    score: score ? [score[1], Number(score[2])] : null,
+    nps: nps ? Number(nps[1]) : null,
+  };
+  renderStatus();
+}
+
+function renderStatus() {
+  const state = view.state;
+  const primeColor = other(view.player);
+  let status;
+  let detail = '';
+  if (view.fatal) {
+    status = 'Prime ne peut pas démarrer.';
+    detail = view.fatal;
+  } else if (!state) {
+    status = 'Chargement de Prime…';
+  } else if (view.error) {
+    status = 'Erreur du moteur.';
+    detail = `${view.error}. Lance une nouvelle partie pour repartir.`;
+  } else if (state.status !== 'playing') {
+    status = endText(state);
+    detail = lastPrimeText(false);
+  } else if (view.thinking) {
+    status = 'Prime réfléchit…';
+    const info = view.info;
+    if (info) {
+      const parts = [];
+      if (info.depth) parts.push(`profondeur ${info.depth}`);
+      if (info.score) parts.push(scoreText(info.score[0], info.score[1], primeColor));
+      if (info.nps >= 1e6) {
+        parts.push(`${(info.nps / 1e6).toFixed(1).replace('.', ',')}${NBSP}M nœuds/s`);
+      } else if (info.nps) {
+        parts.push(`${Math.round(info.nps / 1000)}${NBSP}k nœuds/s`);
+      }
+      detail = parts.join(' · ');
+    }
+  } else {
+    status = state.check ? `Échec${THIN}! À toi de jouer.` : 'À toi de jouer.';
+    detail = lastPrimeText(true);
+  }
+  $('status').textContent = status;
+  $('detail').textContent = detail;
+}
+
+// Le dernier coup de Prime, s'il est le dernier de la partie, avec ce que
+// Prime en pense (`withScore`).
+function lastPrimeText(withScore) {
+  const played = view.lastPrime;
+  const count = view.state.uci.length;
+  if (!played || !count || moverOf(count - 1) === view.player) return '';
+  let text = `Prime a joué ${fan(played.san)}`;
+  if (!withScore) return text;
+  if (played.fromBook) {
+    text += ' · coup du livre';
+  } else if (played.score) {
+    const [kind, value] = played.score.split(' ');
+    text += ` · profondeur ${played.depth} · ${scoreText(kind, Number(value), played.color)}`;
+  }
+  return text;
+}
+
+function endText(state) {
+  switch (state.status) {
+    case 'checkmate': return state.turn === view.player ? 'Échec et mat. Prime gagne.' : `Échec et mat. Tu as gagné${THIN}!`;
+    case 'stalemate': return `Pat${NBSP}: partie nulle.`;
+    case 'repetition': return 'Partie nulle par triple répétition.';
+    case 'fifty': return `Partie nulle${NBSP}: 50 coups sans prise ni coup de pion.`;
+    case 'material': return `Partie nulle${NBSP}: plus assez de matériel pour mater.`;
+    default: return '';
+  }
+}
+
+// Résultat au format PGN, ou null si la partie continue.
+function resultOf(state) {
+  if (!state || state.status === 'playing') return null;
+  if (state.status === 'checkmate') return state.turn === 'white' ? '0-1' : '1-0';
+  return '1/2-1/2';
+}
+
+let renderedMoves = '';
+
+function renderMoves() {
+  const state = view.state;
+  const moves = state ? state.moves : [];
+  const result = resultOf(state);
+  const key = `${moves.join(' ')}|${result}`;
+  if (key === renderedMoves) return;
+  renderedMoves = key;
+  const box = $('moves');
+  box.textContent = '';
+  const cell = (className, text) => {
+    const div = document.createElement('div');
+    div.className = className;
+    div.textContent = text;
+    box.append(div);
+    return div;
+  };
+  if (!moves.length) {
+    cell('empty', 'Aucun coup joué.');
+    return;
+  }
+  moves.forEach((move, index) => {
+    if (index % 2 === 0) cell('num', `${index / 2 + 1}.`);
+    cell(index === moves.length - 1 ? 'mv current' : 'mv', fan(move));
+  });
+  if (moves.length % 2 === 1) cell('mv', '');
+  if (result) cell('result', result.replace('1/2', '½'));
+  box.scrollTop = box.scrollHeight;
+}
+
+function hasPlayerMove() {
+  return Boolean(view.state) && view.state.uci.some((_, index) => moverOf(index) === view.player);
+}
+
+function renderControls() {
+  const loaded = Boolean(view.state) && !view.fatal;
+  $('new').disabled = !view.engine || Boolean(view.fatal);
+  $('undo').disabled = !loaded || !hasPlayerMove() || Boolean(view.optimistic);
+  $('copy-pgn').disabled = !loaded;
+  $('copy-fen').disabled = !loaded;
+  $('side-hint').hidden = !view.state || settings.side === view.sideAtStart;
+  const overlay = $('overlay');
+  overlay.hidden = loaded;
+  if (view.fatal) $('overlay-text').textContent = `Prime ne peut pas démarrer${NBSP}: ${view.fatal}.`;
+}
+
+// ——— Animation des coups ———
+
+function animateMove(uci) {
+  if (reducedMotion.matches) return;
+  const from = uci.slice(0, 2);
+  const to = uci.slice(2, 4);
+  slide(from, to);
+  const piece = currentPieces()[to];
+  if (piece && piece.type === 'k' && Math.abs(fileOf(from) - fileOf(to)) === 2) slide(...castlingRook(from, to));
+}
+
+function slide(from, to) {
+  const piece = squareEls.get(to).querySelector('.piece');
+  if (!piece) return;
+  const start = squareEls.get(from).getBoundingClientRect();
+  const end = squareEls.get(to).getBoundingClientRect();
+  piece.classList.add('moving');
+  const animation = piece.animate(
+    [{ transform: `translate(${start.left - end.left}px, ${start.top - end.top}px)` }, { transform: 'none' }],
+    { duration: 180, easing: 'cubic-bezier(.2, .7, .3, 1)' },
+  );
+  animation.onfinish = () => piece.classList.remove('moving');
+  animation.oncancel = animation.onfinish;
+}
+
+// ——— Partie ———
+
+function fail(error) {
+  if (error instanceof Cancelled) return;
+  view.error = error.message || String(error);
+  view.thinking = false;
+  render();
+}
+
+// Prépare un moteur neuf (ou vidé) : graine, livre, position initiale.
+async function reset() {
+  if (view.thinking || view.engine.broken) view.engine.restart();
+  view.thinking = false;
+  view.error = null;
+  await send(`seed ${randomSeed()}`);
+  await send(`book ${settings.book ? 'on' : 'off'}`);
+  return send('new');
+}
+
+async function newGame() {
+  const generation = ++view.generation;
+  view.player = settings.side === 'random' ? (Math.random() < 0.5 ? 'white' : 'black') : settings.side;
+  view.sideAtStart = settings.side;
+  view.orientation = view.player;
+  view.selected = null;
+  view.lastPrime = null;
+  view.info = null;
+  view.optimistic = null;
+  view.optimisticMove = null;
+  const state = await reset();
+  if (generation !== view.generation) return;
+  buildBoard();
+  view.state = state;
+  render();
+  store();
+  primeIfItsTurn(generation);
+}
+
+// Reprend une partie sauvegardée, coup par coup.
+async function resume(game) {
+  const generation = ++view.generation;
+  view.player = game.player;
+  view.sideAtStart = settings.side;
+  view.orientation = game.player;
+  let state = await reset();
+  for (const move of game.uci) state = await send(`play ${move}`);
+  if (generation !== view.generation) return;
+  buildBoard();
+  view.state = state;
+  render();
+  primeIfItsTurn(generation);
+}
+
+function primeIfItsTurn(generation) {
+  const state = view.state;
+  if (state.status === 'playing' && state.turn !== view.player) primeMove(generation);
+}
+
+async function primeMove(generation) {
+  view.thinking = true;
+  view.info = null;
+  render();
+  const started = performance.now();
+  try {
+    const state = await send(`go ${settings.level} ${settings.time}`);
+    const wait = MIN_REPLY_MS - (performance.now() - started);
+    if (wait > 0) await sleep(wait);
+    if (generation !== view.generation) return;
+    view.thinking = false;
+    view.lastPrime = {
+      san: state.san,
+      fromBook: state.from_book,
+      depth: state.depth,
+      score: state.score,
+      color: other(state.turn),
+    };
+    view.state = state;
+    render();
+    animateMove(state.move);
+    store();
+  } catch (error) {
+    if (generation === view.generation) fail(error);
+  }
+}
+
+async function playMove(uci, animate) {
+  const generation = view.generation;
+  view.selected = null;
+  view.optimistic = applyLocal(currentPieces(), uci);
+  view.optimisticMove = uci;
+  render();
+  if (animate) animateMove(uci);
+  try {
+    const state = await send(`play ${uci}`);
+    if (generation !== view.generation) return;
+    view.optimistic = null;
+    view.optimisticMove = null;
+    view.state = state;
+    render();
+    store();
+    primeIfItsTurn(generation);
+  } catch (error) {
+    if (generation !== view.generation) return;
+    view.optimistic = null;
+    view.optimisticMove = null;
+    fail(error);
+  }
+}
+
+// Coup du joueur de `from` à `to`, s'il est légal : demande la pièce d'une
+// promotion.
+function tryMove(from, to, animate) {
+  const moves = view.state.legal.filter((move) => move.startsWith(from + to));
+  if (moves.length === 1) {
+    playMove(moves[0], animate);
+  } else if (moves.length > 1) {
+    askPromotion(from + to);
+  }
+}
+
+function askPromotion(move) {
+  view.selected = null;
+  renderBoard();
+  const choices = $('choices');
+  choices.textContent = '';
+  for (const type of 'qrbn') {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.setAttribute('aria-label', NAMES[type]);
+    button.append(pieceSpan({ color: view.player, type }));
+    button.addEventListener('click', () => {
+      $('promotion').hidden = true;
+      playMove(move + type, true);
+    });
+    choices.append(button);
+  }
+  $('promotion').hidden = false;
+  choices.firstChild.focus();
+}
+
+$('promotion').addEventListener('click', (event) => {
+  if (event.target === $('promotion')) $('promotion').hidden = true;
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !$('promotion').hidden) $('promotion').hidden = true;
+});
+
+// Reprend les coups jusqu'au dernier du joueur compris.
+async function undo() {
+  if (!hasPlayerMove() || view.optimistic) return;
+  const moves = view.state.uci;
+  let keep = moves.length;
+  while (keep > 0) {
+    keep -= 1;
+    if (moverOf(keep) === view.player) break;
+  }
+  const generation = ++view.generation;
+  view.selected = null;
+  view.lastPrime = null;
+  view.info = null;
+  $('promotion').hidden = true;
+  let state;
+  if (view.thinking || view.engine.broken) {
+    // Prime cherche : on repart d'un moteur neuf, rejoué jusque-là.
+    state = await reset();
+    for (const move of moves.slice(0, keep)) state = await send(`play ${move}`);
+  } else {
+    state = await send(`undo ${moves.length - keep}`);
+  }
+  if (generation !== view.generation) return;
+  view.state = state;
+  render();
+  store();
+}
+
+// ——— Souris, doigt et clavier ———
+
+let press = null;
+
+function squareAt(x, y) {
+  const rect = $('board').getBoundingClientRect();
+  const col = Math.floor(((x - rect.left) / rect.width) * 8);
+  const row = Math.floor(((y - rect.top) / rect.height) * 8);
+  if (col < 0 || col > 7 || row < 0 || row > 7) return null;
+  const file = view.orientation === 'white' ? col : 7 - col;
+  const rank = view.orientation === 'white' ? 7 - row : row;
+  return FILES[file] + (rank + 1);
+}
+
+function isOwnPiece(square) {
+  const piece = currentPieces()[square];
+  return Boolean(piece) && piece.color === view.player;
+}
+
+// Clic (ou toucher) sur une case.
+function tap(square, wasSelected) {
+  if (!canMove()) return;
+  if (view.selected && view.selected !== square && targetsOf(view.selected).includes(square)) {
+    tryMove(view.selected, square, true);
+    return;
+  }
+  view.selected = isOwnPiece(square) && !wasSelected ? square : null;
+  renderBoard();
+}
+
+const board = $('board');
+
+board.addEventListener('pointerdown', (event) => {
+  if (event.button !== 0 || !canMove()) return;
+  const square = squareAt(event.clientX, event.clientY);
+  if (!square) return;
+  event.preventDefault();
+  press = {
+    square,
+    x: event.clientX,
+    y: event.clientY,
+    pointer: event.pointerId,
+    wasSelected: view.selected === square,
+    own: isOwnPiece(square),
+    ghost: null,
+  };
+  if (press.own && view.selected !== square) {
+    view.selected = square;
+    renderBoard();
+  }
+  board.setPointerCapture(event.pointerId);
+});
+
+board.addEventListener('pointermove', (event) => {
+  if (!press || event.pointerId !== press.pointer || !press.own) return;
+  if (!press.ghost) {
+    if (Math.hypot(event.clientX - press.x, event.clientY - press.y) < 5) return;
+    const piece = currentPieces()[press.square];
+    const ghost = pieceSpan(piece);
+    ghost.classList.add('ghost');
+    ghost.style.fontSize = `${(board.getBoundingClientRect().width / 8) * 0.85}px`;
+    document.body.append(ghost);
+    press.ghost = ghost;
+    squareEls.get(press.square).querySelector('.piece')?.classList.add('lifted');
+  }
+  press.ghost.style.transform = `translate(${event.clientX}px, ${event.clientY}px) translate(-50%, -50%)`;
+  const over = squareAt(event.clientX, event.clientY);
+  for (const [name, square] of squareEls) square.classList.toggle('drop', name === over);
+});
+
+function endPress() {
+  const current = press;
+  press = null;
+  if (current && current.ghost) {
+    current.ghost.remove();
+    squareEls.get(current.square).querySelector('.piece')?.classList.remove('lifted');
+    for (const square of squareEls.values()) square.classList.remove('drop');
+  }
+  return current;
+}
+
+board.addEventListener('pointerup', (event) => {
+  if (!press || event.pointerId !== press.pointer) return;
+  const current = endPress();
+  const square = squareAt(event.clientX, event.clientY);
+  if (current.ghost) {
+    if (square && square !== current.square && targetsOf(current.square).includes(square)) {
+      tryMove(current.square, square, false);
+    } else {
+      renderBoard();
+    }
+  } else if (square === current.square) {
+    tap(square, current.wasSelected);
+  }
+});
+
+board.addEventListener('pointercancel', () => {
+  if (endPress()) renderBoard();
+});
+
+// Clavier : Entrée ou Espace sur une case (clic sans pointeur).
+board.addEventListener('click', (event) => {
+  const square = event.target.closest('.sq');
+  if (event.detail === 0 && square) tap(square.dataset.square, view.selected === square.dataset.square);
+});
+
+// ——— Commandes du panneau ———
+
+function catching(action) {
+  return () => action().catch(fail);
+}
+
+async function copy(text, button) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const area = document.createElement('textarea');
+    area.value = text;
+    document.body.append(area);
+    area.select();
+    document.execCommand('copy');
+    area.remove();
+  }
+  const label = button.textContent;
+  button.textContent = `Copiée${THIN}!`;
+  setTimeout(() => { button.textContent = label; }, 1400);
+}
+
+function pgn() {
+  const state = view.state;
+  const now = new Date();
+  const pad = (number) => String(number).padStart(2, '0');
+  const prime = `Prime ${view.about ? view.about.version : ''} (niveau ${settings.level})`;
+  const result = resultOf(state) || '*';
+  const tags = [
+    ['Event', 'Partie contre Prime'],
+    ['Site', 'Navigateur'],
+    ['Date', `${now.getFullYear()}.${pad(now.getMonth() + 1)}.${pad(now.getDate())}`],
+    ['Round', '-'],
+    ['White', view.player === 'white' ? 'Joueur' : prime],
+    ['Black', view.player === 'black' ? 'Joueur' : prime],
+    ['Result', result],
+  ];
+  const tokens = [];
+  state.moves.forEach((move, index) => {
+    if (index % 2 === 0) tokens.push(`${index / 2 + 1}.`);
+    tokens.push(move);
+  });
+  tokens.push(result);
+  // Lignes de 80 caractères au plus.
+  const lines = [];
+  let line = '';
+  for (const token of tokens) {
+    if (line && line.length + 1 + token.length > 80) {
+      lines.push(line);
+      line = token;
+    } else {
+      line = line ? `${line} ${token}` : token;
+    }
+  }
+  lines.push(line);
+  return `${tags.map(([name, value]) => `[${name} "${value}"]`).join('\n')}\n\n${lines.join('\n')}\n`;
+}
+
+function bindControls() {
+  for (const input of document.querySelectorAll('input[name=side]')) {
+    input.checked = input.value === settings.side;
+    input.addEventListener('change', () => {
+      settings.side = input.value;
+      store();
+      renderControls();
+    });
+  }
+  for (const input of document.querySelectorAll('input[name=time]')) {
+    input.checked = Number(input.value) === settings.time;
+    input.addEventListener('change', () => {
+      settings.time = Number(input.value);
+      store();
+    });
+  }
+  const level = $('level');
+  level.value = settings.level;
+  level.addEventListener('input', () => {
+    settings.level = Number(level.value);
+    renderLevel();
+    renderCards();
+    store();
+  });
+  const book = $('book');
+  book.checked = settings.book;
+  book.addEventListener('change', () => {
+    settings.book = book.checked;
+    store();
+    if (view.state) send(`book ${settings.book ? 'on' : 'off'}`).catch(fail);
+  });
+  $('new').addEventListener('click', catching(newGame));
+  $('undo').addEventListener('click', catching(undo));
+  $('flip').addEventListener('click', () => {
+    view.orientation = other(view.orientation);
+    buildBoard();
+    render();
+  });
+  $('copy-pgn').addEventListener('click', () => copy(pgn(), $('copy-pgn')));
+  $('copy-fen').addEventListener('click', () => copy(view.state.fen, $('copy-fen')));
+}
+
+// ——— Démarrage ———
+
+function wasmBytes() {
+  const node = $('prime-wasm');
+  const text = node.textContent.replace(/\s+/g, '');
+  node.remove();
+  if (!/^[A-Za-z0-9+/]+=*$/.test(text)) {
+    throw new Error("cette page est le modèle : construis-la avec web/build.sh");
+  }
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(text);
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+
+async function start() {
+  loadStorage();
+  bindControls();
+  buildBoard();
+  renderLevel();
+  render();
+  try {
+    if (typeof WebAssembly !== 'object' || typeof Worker !== 'function') {
+      throw new Error('ton navigateur ne connaît pas WebAssembly');
+    }
+    const bytes = wasmBytes();
+    if (!WebAssembly.validate(bytes)) {
+      throw new Error('ton navigateur est trop ancien (il faut WebAssembly SIMD)');
+    }
+    view.engine = new Engine(bytes, onInfo);
+    view.about = await send('about');
+  } catch (error) {
+    view.fatal = error.message || String(error);
+    render();
+    return;
+  }
+  $('version').textContent = view.about.version;
+  renderLevel();
+  if (savedGame && savedGame.uci.length) {
+    try {
+      await resume(savedGame);
+      return;
+    } catch {
+      // Partie illisible : on en commence une autre.
+    }
+  }
+  await newGame().catch(fail);
+}
+
+start();
+</script>
+</body>
+</html>

@@ -139,9 +139,10 @@ use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::board::Board;
+use crate::clock::Instant;
 use crate::eval::{self, Value};
 use crate::moves::{Move, MoveList};
 use crate::nnue::{self, Network, NnueStack};

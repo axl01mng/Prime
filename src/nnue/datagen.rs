@@ -41,7 +41,7 @@ use crate::eval::Value;
 use crate::nnue::data::{Outcome, Record};
 use crate::rng::Rng;
 use crate::search::{is_mate_score, Evaluator, Limits, Searcher};
-use crate::types::{Color, PieceType};
+use crate::types::Color;
 
 /// Score (en centipions, en valeur absolue) au-delà duquel une partie est
 /// considérée comme gagnée, s'il dure [`WIN_PLIES`] demi-coups.
@@ -333,19 +333,9 @@ fn game_over(board: &Board, ply: u32) -> Option<Outcome> {
     }
     let drawn = board.is_repetition()
         || board.halfmove_clock() >= 100
-        || insufficient_material(board)
+        || board.insufficient_material()
         || ply >= MAX_GAME_PLIES;
     drawn.then_some(Outcome::Draw)
-}
-
-/// Vrai si aucun camp ne peut mater : rois seuls, ou un seul fou ou cavalier
-/// en tout.
-fn insufficient_material(board: &Board) -> bool {
-    let heavy = board.pieces(PieceType::Pawn)
-        | board.pieces(PieceType::Rook)
-        | board.pieces(PieceType::Queen);
-    let minors = board.pieces(PieceType::Knight) | board.pieces(PieceType::Bishop);
-    heavy == 0 && minors.count_ones() <= 1
 }
 
 #[cfg(test)]
@@ -451,7 +441,7 @@ mod tests {
 
     #[test]
     fn insufficient_material_is_recognised() {
-        let insufficient = |fen: &str| insufficient_material(&Board::from_fen(fen).unwrap());
+        let insufficient = |fen: &str| Board::from_fen(fen).unwrap().insufficient_material();
         assert!(insufficient("8/8/4k3/8/8/3K4/8/8 w - - 0 1"));
         assert!(insufficient("8/8/4k3/8/8/3K4/8/6b1 w - - 0 1"));
         assert!(insufficient("8/8/4k3/8/8/3K4/8/6N1 w - - 0 1"));

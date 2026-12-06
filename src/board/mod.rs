@@ -244,6 +244,27 @@ impl Board {
         })
     }
 
+    /// Nombre de fois où la position courante est déjà apparue dans la
+    /// partie, depuis la dernière prise ou le dernier coup de pion : 2 ou
+    /// plus, elle en est à sa troisième occurrence, et la partie est nulle.
+    pub fn repetitions(&self) -> usize {
+        let reversible = (self.halfmove_clock as usize).min(self.history.len());
+        (4..=reversible)
+            .step_by(2)
+            .filter(|&plies_ago| self.history[self.history.len() - plies_ago].hash == self.hash)
+            .count()
+    }
+
+    /// Vrai si aucun camp ne peut mater : rois seuls, ou un seul fou ou
+    /// cavalier en tout.
+    pub fn insufficient_material(&self) -> bool {
+        let heavy = self.pieces(PieceType::Pawn)
+            | self.pieces(PieceType::Rook)
+            | self.pieces(PieceType::Queen);
+        let minors = self.pieces(PieceType::Knight) | self.pieces(PieceType::Bishop);
+        heavy == 0 && minors.count_ones() <= 1
+    }
+
     /// Hash Zobrist recalculé entièrement. Le hash courant est maintenu
     /// incrémentalement ; les deux doivent toujours coïncider.
     pub fn compute_hash(&self) -> u64 {
