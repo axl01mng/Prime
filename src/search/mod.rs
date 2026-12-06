@@ -82,8 +82,8 @@
 //! meilleure variante, la troisième sans ceux des deux premières, et ainsi
 //! de suite. Chaque variante garde sa fenêtre d'aspiration d'une profondeur
 //! à l'autre. Un mat trouvé n'arrête la recherche que si toutes les variantes
-//! en sont. Avec une seule variante, la recherche est exactement celle d'avant
-//! la v1.4.
+//! en sont. Avec une seule variante (par défaut), la recherche n'en est pas
+//! changée : elle visite exactement les mêmes nœuds.
 //!
 //! # Évaluation
 //!

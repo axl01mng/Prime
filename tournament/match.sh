@@ -229,7 +229,7 @@ engine1=(-engine "cmd=$bin1" "name=$name1")
 ((threads1 == 1)) || engine1+=("option.Threads=$threads1")
 engine2=(-engine "cmd=$bin2" "name=$name2")
 ((threads2 == 1)) || engine2+=("option.Threads=$threads2")
-# Le livre d'ouvertures (v1.3) est coupé : les parties partent des positions
+# Le livre d'ouvertures (v1.2) est coupé : les parties partent des positions
 # du fichier EPD, et la mesure porte sur la recherche. Il n'est coupé que
 # chez les moteurs qui ont l'option : cutechess-cli se plaindrait des autres.
 has_option() { [[ $(printf 'uci\nquit\n' | "$1" 2>/dev/null) == *"option name $2 "* ]]; }
