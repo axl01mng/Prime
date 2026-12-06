@@ -14,8 +14,8 @@
 //! | `state` | rien : l'état de la partie seulement |
 //! | `about` | rien : la version de Prime et la force de chaque niveau |
 //!
-//! `about` répond `{"name":"Prime","version":"1.4.0","max_level":20,
-//! "elo":[800,…]}`, la force en points Elo des niveaux 0 à 19
+//! `about` répond `{"name":"Prime","version":"1.2.0","max_level":20,
+//! "elo":[410,…]}`, la force en points Elo des niveaux 0 à 19
 //! ([`ELO_OF_LEVEL`]). Toute autre commande répond par l'état de la partie :
 //! `{"fen":"…","turn":"white","status":"playing","check":false,"book":true,
 //! "legal":["e2e4",…],"moves":["e4",…],"uci":["e2e4",…]}`. Le statut vaut

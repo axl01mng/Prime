@@ -27,11 +27,15 @@ use crate::search::{Limits, SearchResult};
 /// Niveau de la pleine force.
 pub const MAX_LEVEL: u32 = 20;
 
-/// Force de chaque niveau entier, de 0 à 19, en points Elo. Estimations
-/// provisoires, en attendant les matchs de calibrage.
+/// Force de chaque niveau entier, de 0 à 19, en points Elo sur l'échelle de
+/// Stockfish 19 bridé (`UCI_Elo`), mesurée à 10 s plus 0,1 s par coup contre
+/// Stockfish (et, sous son minimum de 1320, contre des niveaux plus forts de
+/// Prime). Les niveaux 1, 3, 7 et 17 sont interpolés entre leurs voisins, et
+/// la table est rendue croissante. Précision : environ ±80 Elo, davantage
+/// pour les niveaux 0 à 4 (jusqu'à ±190).
 pub const ELO_OF_LEVEL: [u32; MAX_LEVEL as usize] = [
-    800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900, 2000, 2100, 2200, 2300,
-    2400, 2500, 2600, 2700,
+    410, 550, 700, 810, 930, 1110, 1280, 1380, 1470, 1660, 1960, 2210, 2450, 2550, 2560, 2590,
+    2680, 2710, 2740, 2750,
 ];
 
 /// Force du niveau le plus faible.
