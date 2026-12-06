@@ -933,3 +933,140 @@ fn several_threads_stop_on_order() {
         .legal_moves()
         .contains(&result.best_move.unwrap()));
 }
+
+// --- Recherche à plusieurs variantes (MultiPV) ----------------------------
+
+/// Recherche de `board` à la profondeur `depth`, avec `multipv` variantes.
+fn search_lines(
+    searcher: &mut Searcher,
+    board: &mut Board,
+    depth: u32,
+    multipv: usize,
+) -> SearchResult {
+    let limits = Limits {
+        depth: Some(depth),
+        multipv,
+        ..Limits::default()
+    };
+    searcher.think(board, &limits, |_| {})
+}
+
+#[test]
+fn every_line_has_its_minimax_score() {
+    // Sans table ni élagage, avec autant de variantes que de coups : chaque
+    // variante a exactement le score du minimax de son premier coup, chaque
+    // coup a sa variante, et les variantes vont de la meilleure à la moins
+    // bonne.
+    for evaluator in evaluators() {
+        for (fen, max_depth) in MINIMAX_POSITIONS {
+            let mut board = board(fen);
+            let legal = board.legal_moves();
+            let depth = max_depth.min(3);
+            let result = search_lines(&mut exact_searcher(0, evaluator), &mut board, depth, 256);
+            assert_eq!(result.lines.len(), legal.len(), "{fen}");
+            assert_eq!(result.score, result.lines[0].score);
+            assert_eq!(result.pv, result.lines[0].pv);
+            for pair in result.lines.windows(2) {
+                assert!(pair[0].score >= pair[1].score, "{fen} : {pair:?}");
+            }
+            let mut first_moves: Vec<Move> = result.lines.iter().map(|line| line.pv[0]).collect();
+            for line in &result.lines {
+                let mv = line.pv[0];
+                board.make_move(mv);
+                let expected = -minimax(&mut board, depth - 1, 1, &mut 0, evaluator);
+                board.unmake_move(mv);
+                assert_eq!(line.score, expected, "{fen} : {mv} ({evaluator:?})");
+            }
+            first_moves.sort_by_key(|mv| mv.to_string());
+            first_moves.dedup();
+            assert_eq!(first_moves.len(), legal.len(), "{fen}");
+        }
+    }
+}
+
+#[test]
+fn several_lines_with_the_full_search() {
+    // Recherche complète (table, élagages) : des variantes distinctes et
+    // légales, rangées par score, la première étant le résultat.
+    let mut board = Board::startpos();
+    play(&mut board, "e2e4 e7e5 g1f3 b8c6");
+    let result = search_lines(&mut classic(), &mut board, 6, 4);
+    assert_eq!(result.lines.len(), 4);
+    assert_eq!(result.best_move, Some(result.lines[0].pv[0]));
+    assert_eq!(result.score, result.lines[0].score);
+    for pair in result.lines.windows(2) {
+        assert!(pair[0].score >= pair[1].score, "{pair:?}");
+        assert_ne!(pair[0].pv[0], pair[1].pv[0]);
+    }
+    for line in &result.lines {
+        let mut copy = board.clone();
+        for &mv in &line.pv {
+            assert!(copy.legal_moves().contains(&mv), "{line:?}");
+            copy.make_move(mv);
+        }
+    }
+    let firsts: Vec<Move> = result.lines.iter().map(|line| line.pv[0]).collect();
+    for (index, mv) in firsts.iter().enumerate() {
+        assert!(!firsts[index + 1..].contains(mv), "{firsts:?}");
+    }
+}
+
+#[test]
+fn no_more_lines_than_moves() {
+    // Deux coups légaux : deux variantes, même si on en demande cinq. Une
+    // seule variante demandée : la liste reste vide.
+    let mut two_moves = board("7k/8/8/8/8/8/8/K6R b - - 0 1");
+    let result = search_lines(&mut classic(), &mut two_moves, 4, 5);
+    assert_eq!(result.lines.len(), 2);
+    let result = search_lines(&mut classic(), &mut two_moves, 4, 1);
+    assert!(result.lines.is_empty());
+    // Maté : aucun coup, donc une seule « variante », vide : la liste reste
+    // vide aussi.
+    let mut mated = board("3R2k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1");
+    let result = search_lines(&mut classic(), &mut mated, 3, 3);
+    assert_eq!(result.best_move, None);
+    assert!(result.lines.is_empty());
+}
+
+#[test]
+fn the_mate_comes_first() {
+    // Le mat du couloir en tête, les autres coups ensuite. Le mat trouvé
+    // n'arrête pas la recherche tant que les autres variantes n'en sont pas.
+    let mut board = board("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1");
+    let mut depths = Vec::new();
+    let limits = Limits {
+        depth: Some(4),
+        multipv: 3,
+        ..Limits::default()
+    };
+    classic().think(&mut board, &limits, |result| depths.push(result.depth));
+    assert_eq!(depths, [1, 2, 3, 4]);
+    let result = search_lines(&mut classic(), &mut board, 4, 3);
+    assert_eq!(result.lines[0].pv[0].to_string(), "d1d8");
+    assert_eq!(result.lines[0].score, MATE - 1);
+    assert!(result.lines[1].score < MATE_BOUND);
+}
+
+#[test]
+fn uci_lines_carry_their_rank() {
+    let mut board = Board::startpos();
+    let result = search_lines(&mut classic(), &mut board, 3, 3);
+    let infos = result.uci_infos();
+    assert_eq!(infos.len(), 3);
+    for (index, info) in infos.iter().enumerate() {
+        assert!(
+            info.starts_with(&format!(
+                "info depth 3 seldepth {} multipv {} score ",
+                result.seldepth,
+                index + 1
+            )),
+            "{info}"
+        );
+        let first = result.lines[index].pv[0].to_string();
+        assert!(info.contains(&format!(" pv {first}")), "{info}");
+    }
+    // Une seule variante : la ligne habituelle, sans rang.
+    let single = search_lines(&mut classic(), &mut board, 3, 1);
+    assert_eq!(single.uci_infos(), vec![single.uci_info()]);
+    assert!(!single.uci_info().contains("multipv"));
+}

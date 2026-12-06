@@ -26,6 +26,8 @@
 //! - `Clear Hash` : vide la table de transposition ;
 //! - `Threads` : nombre de fils de recherche (voir la recherche parallèle
 //!   dans [`crate::search`]) ;
+//! - `MultiPV` : nombre de variantes à chercher, chacune avec un premier coup
+//!   différent, et à afficher (`info … multipv 1 …`, `multipv 2`…) ;
 //! - `Move Overhead` : le temps (en millisecondes) réservé à chaque coup pour
 //!   la latence entre le moteur et l'interface ;
 //! - `Use NNUE` : évaluation par le réseau intégré (par défaut), ou par
@@ -72,6 +74,10 @@ const DEFAULT_MOVE_OVERHEAD: u64 = 30;
 
 /// Valeur maximale de l'option `Move Overhead`, en millisecondes.
 const MAX_MOVE_OVERHEAD: u64 = 5_000;
+
+/// Valeur maximale de l'option `MultiPV` : aucune position n'a autant de
+/// coups légaux.
+const MAX_MULTIPV: usize = 256;
 
 /// Graine du tirage des coups du livre : l'horloge, pour que Prime varie ses
 /// ouvertures d'une partie à l'autre.
@@ -245,6 +251,8 @@ pub struct UciEngine<W: Write + Send + 'static> {
     clear_hash_pending: bool,
     /// Nombre de fils de recherche demandé (option `Threads`).
     threads: usize,
+    /// Nombre de variantes à chercher (option `MultiPV`).
+    multipv: usize,
     /// Évaluation par le réseau (option `Use NNUE`).
     use_nnue: bool,
     /// Tables de finales (option `SyzygyPath`), et réglages de leur
@@ -276,6 +284,7 @@ impl<W: Write + Send + 'static> UciEngine<W> {
             applied_hash_mb: DEFAULT_HASH_MB,
             clear_hash_pending: false,
             threads: 1,
+            multipv: 1,
             use_nnue: true,
             tablebases: None,
             syzygy: SyzygySettings::default(),
@@ -342,6 +351,9 @@ impl<W: Write + Send + 'static> UciEngine<W> {
         self.send("option name Clear Hash type button");
         self.send(&format!(
             "option name Threads type spin default 1 min 1 max {MAX_THREADS}"
+        ));
+        self.send(&format!(
+            "option name MultiPV type spin default 1 min 1 max {MAX_MULTIPV}"
         ));
         self.send(&format!(
             "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD} min 0 max {MAX_MOVE_OVERHEAD}"
@@ -411,6 +423,13 @@ impl<W: Write + Send + 'static> UciEngine<W> {
                 }
                 _ => self.send(&format!(
                     "info string invalid value for Threads (1 to {MAX_THREADS})"
+                )),
+            }
+        } else if name.eq_ignore_ascii_case("MultiPV") {
+            match value.and_then(|value| value.parse::<usize>().ok()) {
+                Some(lines) if (1..=MAX_MULTIPV).contains(&lines) => self.multipv = lines,
+                _ => self.send(&format!(
+                    "info string invalid value for MultiPV (1 to {MAX_MULTIPV})"
                 )),
             }
         } else if name.eq_ignore_ascii_case("Use NNUE") {
@@ -630,7 +649,9 @@ impl<W: Write + Send + 'static> UciEngine<W> {
             .name("search".to_string())
             .spawn(move || {
                 let result = searcher.think(&mut board, &limits, |result| {
-                    send(&out, &result.uci_info());
+                    for line in result.uci_infos() {
+                        send(&out, &line);
+                    }
                 });
                 // En recherche infinie, le coup ne doit être donné qu'après
                 // `stop`, même si la recherche s'est terminée avant (mat).
@@ -649,6 +670,7 @@ impl<W: Write + Send + 'static> UciEngine<W> {
         let mut limits = Limits {
             depth: go.depth,
             nodes: go.nodes,
+            multipv: self.multipv,
             ..Limits::default()
         };
         if let Some(mate) = go.mate {
@@ -807,6 +829,7 @@ mod tests {
                 "option name Hash type spin default 16 min 1 max 4096".to_string(),
                 "option name Clear Hash type button".to_string(),
                 "option name Threads type spin default 1 min 1 max 256".to_string(),
+                "option name MultiPV type spin default 1 min 1 max 256".to_string(),
                 "option name Move Overhead type spin default 30 min 0 max 5000".to_string(),
                 "option name Use NNUE type check default true".to_string(),
                 "option name OwnBook type check default true".to_string(),
@@ -890,6 +913,61 @@ mod tests {
         // Le meilleur coup est le premier coup de la dernière variante.
         let last_info = lines.iter().rev().find(|l| l.starts_with("info")).unwrap();
         assert!(last_info.contains(&format!(" pv {mv}")), "{last_info}");
+    }
+
+    #[test]
+    fn multipv_reports_every_line() {
+        let lines = run(&[
+            "setoption name MultiPV value 3",
+            "position startpos moves e2e4",
+            "go depth 4",
+        ]);
+        // Trois variantes par profondeur, rangées, de premiers coups différents.
+        for depth in 1..=4 {
+            let infos: Vec<&String> = lines
+                .iter()
+                .filter(|line| line.starts_with(&format!("info depth {depth} ")))
+                .collect();
+            assert_eq!(infos.len(), 3, "{lines:#?}");
+            let mut firsts = Vec::new();
+            for (index, info) in infos.iter().enumerate() {
+                assert!(
+                    info.contains(&format!(" multipv {} score ", index + 1)),
+                    "{info}"
+                );
+                let first = info.split(" pv ").nth(1).unwrap().split(' ').next();
+                firsts.push(first.unwrap().to_string());
+            }
+            firsts.sort();
+            firsts.dedup();
+            assert_eq!(firsts.len(), 3, "{infos:#?}");
+        }
+        // Le coup joué est celui de la première variante.
+        let mv = bestmove(&lines);
+        let best = lines
+            .iter()
+            .rev()
+            .find(|line| line.contains(" multipv 1 "))
+            .unwrap();
+        assert!(best.contains(&format!(" pv {mv}")), "{best}");
+    }
+
+    #[test]
+    fn setoption_multipv() {
+        let (mut engine, output) = engine();
+        engine.handle("setoption name MultiPV value 5");
+        assert_eq!(engine.multipv, 5);
+        engine.handle("setoption name multipv value 256");
+        assert_eq!(engine.multipv, 256);
+        assert!(output.text().is_empty());
+        for bad in ["0", "257", "two"] {
+            engine.handle(&format!("setoption name MultiPV value {bad}"));
+        }
+        assert_eq!(engine.multipv, 256);
+        assert_eq!(
+            output.lines(),
+            vec!["info string invalid value for MultiPV (1 to 256)"; 3]
+        );
     }
 
     #[test]

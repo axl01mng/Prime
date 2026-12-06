@@ -74,6 +74,17 @@
 //! `info`, donne le coup, et arrête les fils auxiliaires quand il s'arrête.
 //! Avec un seul fil, la recherche est exactement celle d'avant la v0.8.
 //!
+//! # Plusieurs variantes
+//!
+//! Pour connaître non seulement le meilleur coup mais les suivants
+//! ([`Limits::multipv`], option UCI `MultiPV`), chaque profondeur cherche la
+//! racine plusieurs fois : la deuxième fois sans le premier coup de la
+//! meilleure variante, la troisième sans ceux des deux premières, et ainsi
+//! de suite. Chaque variante garde sa fenêtre d'aspiration d'une profondeur
+//! à l'autre. Un mat trouvé n'arrête la recherche que si toutes les variantes
+//! en sont. Avec une seule variante, la recherche est exactement celle d'avant
+//! la v1.4.
+//!
 //! # Évaluation
 //!
 //! Les feuilles sont évaluées par le réseau de neurones intégré
@@ -123,6 +134,7 @@ pub mod tt;
 #[cfg(test)]
 mod tests;
 
+use std::cmp::Reverse;
 use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -254,6 +266,19 @@ pub struct SearchResult {
     pub tb_hits: u64,
     /// Variante principale : la suite de coups attendue des deux camps.
     pub pv: Vec<Move>,
+    /// Recherche à plusieurs variantes ([`Limits::multipv`] au-delà de 1) :
+    /// toutes les variantes trouvées, de la meilleure à la moins bonne (la
+    /// première est `score` et `pv`). Vide avec une seule variante.
+    pub lines: Vec<PvLine>,
+}
+
+/// Une variante d'une recherche à plusieurs variantes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PvLine {
+    /// Score de la variante, du point de vue du camp au trait.
+    pub score: Value,
+    /// Ses coups, à partir de la racine.
+    pub pv: Vec<Move>,
 }
 
 impl SearchResult {
@@ -269,11 +294,33 @@ impl SearchResult {
     /// omis s'il n'y a aucun coup (mat ou pat), le champ `tbhits` si aucune
     /// position n'a été trouvée dans les tables de finales.
     pub fn uci_info(&self) -> String {
-        let mut line = format!(
-            "info depth {} seldepth {} score {} nodes {} nps {} hashfull {}",
-            self.depth,
-            self.seldepth,
-            UciScore(self.score),
+        self.info_line(None, self.score, &self.pv)
+    }
+
+    /// Lignes `info` du protocole UCI : une par variante (avec son rang,
+    /// `multipv 1`, `multipv 2`…) dans une recherche à plusieurs variantes,
+    /// sinon la seule [`SearchResult::uci_info`].
+    pub fn uci_infos(&self) -> Vec<String> {
+        if self.lines.is_empty() {
+            return vec![self.uci_info()];
+        }
+        self.lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| self.info_line(Some(index + 1), line.score, &line.pv))
+            .collect()
+    }
+
+    fn info_line(&self, multipv: Option<usize>, score: Value, pv: &[Move]) -> String {
+        // L'écriture dans une `String` n'échoue jamais.
+        let mut line = format!("info depth {} seldepth {}", self.depth, self.seldepth);
+        if let Some(rank) = multipv {
+            let _ = write!(line, " multipv {rank}");
+        }
+        let _ = write!(
+            line,
+            " score {} nodes {} nps {} hashfull {}",
+            UciScore(score),
             self.nodes,
             self.nps(),
             self.hashfull,
@@ -282,10 +329,9 @@ impl SearchResult {
             let _ = write!(line, " tbhits {}", self.tb_hits);
         }
         let _ = write!(line, " time {}", self.elapsed.as_millis());
-        if !self.pv.is_empty() {
+        if !pv.is_empty() {
             line.push_str(" pv");
-            for mv in &self.pv {
-                // L'écriture dans une `String` n'échoue jamais.
+            for mv in pv {
                 let _ = write!(line, " {mv}");
             }
         }
@@ -309,6 +355,10 @@ pub struct Limits {
     pub hard_time: Option<Duration>,
     /// Coups à examiner à la racine ; vide (ou sans aucun coup légal) : tous.
     pub search_moves: Vec<Move>,
+    /// Nombre de variantes à chercher, chacune avec un premier coup
+    /// différent (option UCI `MultiPV`) ; 0 compte comme 1. Chaque variante
+    /// coûte une recherche de la racine : la recherche va moins loin.
+    pub multipv: usize,
 }
 
 /// Table triangulaire des variantes principales : la ligne `ply` contient la
@@ -876,6 +926,13 @@ struct Worker<'a> {
     root_best: Option<Move>,
     /// Score du meilleur coup de la racine déjà entièrement cherché.
     root_score: Value,
+    /// Recherche à plusieurs variantes : coups de la racine écartés, ceux
+    /// des variantes déjà trouvées à cette profondeur.
+    root_excluded: MoveList,
+    /// Recherche à plusieurs variantes : pour chaque rang de variante, le
+    /// score de la dernière itération achevée (centre de sa fenêtre
+    /// d'aspiration).
+    line_scores: Vec<Option<Value>>,
     /// Vrai dès que la recherche en cours doit s'interrompre.
     stopped: bool,
     /// Faux tant que la recherche ne doit pas être interrompue.
@@ -917,6 +974,8 @@ impl<'a> Worker<'a> {
             seldepth: 0,
             root_best: None,
             root_score: -INFINITY,
+            root_excluded: MoveList::new(),
+            line_scores: Vec::new(),
             stopped: false,
             interruptible: !main,
             node_limit: match shared.limits.nodes {
@@ -942,49 +1001,114 @@ impl<'a> Worker<'a> {
     ) -> SearchResult {
         let limits = self.shared.limits;
         let max_depth = limits.depth.unwrap_or(MAX_DEPTH).clamp(1, MAX_DEPTH);
+        // Autant de variantes que demandé, dans la limite des coups à chercher.
+        let count = limits.multipv.clamp(1, self.shared.root_moves.len().max(1));
+        self.line_scores = vec![None; count];
 
+        let mut lines: Vec<PvLine> = Vec::new();
         let mut best: Option<SearchResult> = None;
         for depth in 1..=max_depth {
             self.interruptible = interruptible && depth > 1;
-            let Some(score) = self.search_root(board, depth) else {
+            lines = self.search_lines(board, depth, count, &lines);
+            let Some(first) = lines.first() else {
                 break; // interrompue avant d'avoir fini son premier coup
             };
-            let pv = self.pv.line(0).to_vec();
-            // Racine dans les tables de finales : leur verdict fait foi, sauf
-            // si la recherche a trouvé un mat.
-            let score = match self.shared.root_tb_score {
-                Some(tb_score) if !is_mate_score(score) => tb_score,
-                _ => score,
-            };
             let result = SearchResult {
-                best_move: pv.first().copied(),
-                score,
+                best_move: first.pv.first().copied(),
+                score: first.score,
                 depth,
                 seldepth: self.seldepth as u32,
                 nodes: self.total_nodes(),
                 elapsed: self.shared.start.elapsed(),
                 hashfull: self.tt.hashfull(),
                 tb_hits: self.shared.tb_hits.0.load(Ordering::Relaxed),
-                pv,
+                pv: first.pv.clone(),
+                lines: if count > 1 { lines.clone() } else { Vec::new() },
             };
             report(&result);
             let interrupted = self.stopped;
-            // Plus rien à chercher : aucun coup, ou un mat établi. Un score de
-            // mat est prouvé par une suite de coups forcée : le mat trouvé est
-            // sûr, même si les réductions ont pu en cacher un plus court.
-            let settled = result.best_move.is_none() || is_mate_score(result.score);
+            // Plus rien à chercher : aucun coup, ou un mat établi (dans chaque
+            // variante, s'il y en a plusieurs). Un score de mat est prouvé par
+            // une suite de coups forcée : le mat trouvé est sûr, même si les
+            // réductions ont pu en cacher un plus court.
+            let settled =
+                result.best_move.is_none() || lines.iter().all(|line| is_mate_score(line.score));
             // Un seul coup légal : inutile de consommer le temps de la pendule.
             let forced = self.shared.root_moves.len() == 1 && limits.soft_time.is_some();
             let out_of_time = limits
                 .soft_time
                 .is_some_and(|soft| self.shared.start.elapsed() >= soft);
-            self.root_best = result.best_move;
             best = Some(result);
             if interrupted || settled || forced || out_of_time {
                 break;
             }
         }
         best.expect("la profondeur 1 va toujours à son terme")
+    }
+
+    /// Les `count` meilleures variantes de la racine à la profondeur `depth`,
+    /// chacune avec un premier coup différent : la racine est cherchée une
+    /// fois par variante, sans les premiers coups des variantes déjà
+    /// trouvées. Chaque recherche part du coup de même rang à l'itération
+    /// précédente (`previous`), et de sa fenêtre d'aspiration.
+    ///
+    /// Les variantes sont rendues de la meilleure à la moins bonne. Si la
+    /// racine figure dans les tables de finales, leur verdict fait foi, sauf
+    /// mat trouvé. Interrompue, la recherche garde les variantes trouvées
+    /// (aucune si le premier coup de la première n'a pas été entièrement
+    /// cherché), complétées par celles de l'itération précédente.
+    fn search_lines(
+        &mut self,
+        board: &mut Board,
+        depth: u32,
+        count: usize,
+        previous: &[PvLine],
+    ) -> Vec<PvLine> {
+        let mut lines: Vec<PvLine> = Vec::with_capacity(count);
+        let mut seldepth = 0;
+        self.root_excluded.clear();
+        for index in 0..count {
+            self.previous_score = self.line_scores[index];
+            self.root_best = previous
+                .get(index)
+                .and_then(|line| line.pv.first().copied());
+            let searched = self.search_root(board, depth);
+            seldepth = seldepth.max(self.seldepth);
+            let Some(score) = searched else {
+                break;
+            };
+            self.line_scores[index] = self.previous_score;
+            let pv = self.pv.line(0).to_vec();
+            let score = match self.shared.root_tb_score {
+                Some(tb_score) if !is_mate_score(score) => tb_score,
+                _ => score,
+            };
+            if let Some(&mv) = pv.first() {
+                self.root_excluded.push(mv);
+            }
+            lines.push(PvLine { score, pv });
+            if self.stopped {
+                break;
+            }
+        }
+        self.root_excluded.clear();
+        self.seldepth = seldepth;
+        // Tri stable : à score égal, l'ordre de la recherche.
+        lines.sort_by_key(|line| Reverse(line.score));
+        if !lines.is_empty() {
+            for line in previous {
+                if lines.len() >= count {
+                    break;
+                }
+                if lines
+                    .iter()
+                    .all(|found| found.pv.first() != line.pv.first())
+                {
+                    lines.push(line.clone());
+                }
+            }
+        }
+        lines
     }
 
     /// Approfondissement itératif d'un fil auxiliaire : il ne rend compte de
@@ -1307,7 +1431,13 @@ impl<'a> Worker<'a> {
         // Les coups sont générés avant de tester l'horizon : une position sans
         // coup légal est un mat ou un pat, quelle que soit la profondeur.
         let moves = if ply == 0 {
-            self.shared.root_moves.clone()
+            let mut moves = MoveList::new();
+            for &mv in self.shared.root_moves.iter() {
+                if !self.root_excluded.contains(&mv) {
+                    moves.push(mv);
+                }
+            }
+            moves
         } else {
             board.legal_moves()
         };
