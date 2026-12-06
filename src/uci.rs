@@ -28,6 +28,10 @@
 //!   dans [`crate::search`]) ;
 //! - `MultiPV` : nombre de variantes à chercher, chacune avec un premier coup
 //!   différent, et à afficher (`info … multipv 1 …`, `multipv 2`…) ;
+//! - `Skill Level` : niveau de force, de 0 à 20 (pleine force, par défaut ;
+//!   voir [`crate::skill`]) ;
+//! - `UCI_LimitStrength`, `UCI_Elo` : jouer à la force demandée, en points
+//!   Elo, plutôt qu'au niveau `Skill Level` ;
 //! - `Move Overhead` : le temps (en millisecondes) réservé à chaque coup pour
 //!   la latence entre le moteur et l'interface ;
 //! - `Use NNUE` : évaluation par le réseau intégré (par défaut), ou par
@@ -47,8 +51,8 @@
 //! - `SyzygyProbeLimit` : nombre maximal de pièces, rois compris, des
 //!   positions consultées.
 //!
-//! Les options des tables de finales portent les noms de Stockfish, que les
-//! interfaces connaissent (voir [`crate::syzygy`]).
+//! Les options des niveaux de force et des tables de finales portent les noms
+//! de Stockfish, que les interfaces connaissent (voir [`crate::syzygy`]).
 
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -59,11 +63,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::board::Board;
 use crate::book::Book;
+use crate::moves::Move;
 use crate::rng::Rng;
 use crate::search::tt::{DEFAULT_HASH_MB, MAX_HASH_MB};
 use crate::search::{
     Evaluator, Limits, SearchResult, Searcher, SyzygySettings, MAX_DEPTH, MAX_THREADS,
 };
+use crate::skill::{Skill, MAX_ELO, MAX_LEVEL, MIN_ELO};
 use crate::syzygy::Tablebases;
 use crate::timeman::{clock_budget, movetime_budget};
 use crate::types::Color;
@@ -253,6 +259,11 @@ pub struct UciEngine<W: Write + Send + 'static> {
     threads: usize,
     /// Nombre de variantes à chercher (option `MultiPV`).
     multipv: usize,
+    /// Niveau de force (option `Skill Level`), ou force en Elo (options
+    /// `UCI_LimitStrength` et `UCI_Elo`).
+    skill_level: u32,
+    limit_strength: bool,
+    uci_elo: u32,
     /// Évaluation par le réseau (option `Use NNUE`).
     use_nnue: bool,
     /// Tables de finales (option `SyzygyPath`), et réglages de leur
@@ -285,6 +296,9 @@ impl<W: Write + Send + 'static> UciEngine<W> {
             clear_hash_pending: false,
             threads: 1,
             multipv: 1,
+            skill_level: MAX_LEVEL,
+            limit_strength: false,
+            uci_elo: MIN_ELO,
             use_nnue: true,
             tablebases: None,
             syzygy: SyzygySettings::default(),
@@ -354,6 +368,13 @@ impl<W: Write + Send + 'static> UciEngine<W> {
         ));
         self.send(&format!(
             "option name MultiPV type spin default 1 min 1 max {MAX_MULTIPV}"
+        ));
+        self.send(&format!(
+            "option name Skill Level type spin default {MAX_LEVEL} min 0 max {MAX_LEVEL}"
+        ));
+        self.send("option name UCI_LimitStrength type check default false");
+        self.send(&format!(
+            "option name UCI_Elo type spin default {MIN_ELO} min {MIN_ELO} max {MAX_ELO}"
         ));
         self.send(&format!(
             "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD} min 0 max {MAX_MOVE_OVERHEAD}"
@@ -430,6 +451,26 @@ impl<W: Write + Send + 'static> UciEngine<W> {
                 Some(lines) if (1..=MAX_MULTIPV).contains(&lines) => self.multipv = lines,
                 _ => self.send(&format!(
                     "info string invalid value for MultiPV (1 to {MAX_MULTIPV})"
+                )),
+            }
+        } else if name.eq_ignore_ascii_case("Skill Level") {
+            match value.and_then(|value| value.parse::<u32>().ok()) {
+                Some(level) if level <= MAX_LEVEL => self.skill_level = level,
+                _ => self.send(&format!(
+                    "info string invalid value for Skill Level (0 to {MAX_LEVEL})"
+                )),
+            }
+        } else if name.eq_ignore_ascii_case("UCI_LimitStrength") {
+            match value.map(str::to_ascii_lowercase).as_deref() {
+                Some("true") => self.limit_strength = true,
+                Some("false") => self.limit_strength = false,
+                _ => self.send("info string invalid value for UCI_LimitStrength (true or false)"),
+            }
+        } else if name.eq_ignore_ascii_case("UCI_Elo") {
+            match value.and_then(|value| value.parse::<u32>().ok()) {
+                Some(elo) if (MIN_ELO..=MAX_ELO).contains(&elo) => self.uci_elo = elo,
+                _ => self.send(&format!(
+                    "info string invalid value for UCI_Elo ({MIN_ELO} to {MAX_ELO})"
                 )),
             }
         } else if name.eq_ignore_ascii_case("Use NNUE") {
@@ -637,7 +678,14 @@ impl<W: Write + Send + 'static> UciEngine<W> {
             }
         }
 
-        let limits = self.limits(&go);
+        // Un niveau de force bride la recherche, puis tire le coup au sort
+        // parmi ses variantes ; les lignes `info` n'en montrent pas plus que
+        // l'option MultiPV n'en demande.
+        let skill = self.skill();
+        let mut limits = self.limits(&go);
+        skill.restrict(&mut limits);
+        let shown = self.multipv;
+        let mut rng = Rng::new(self.rng.next_u64());
         let infinite = go.infinite || go.is_unlimited();
         let mut searcher = self.searcher.take().expect("moteur de recherche au repos");
         let mut board = self.board.clone();
@@ -649,20 +697,31 @@ impl<W: Write + Send + 'static> UciEngine<W> {
             .name("search".to_string())
             .spawn(move || {
                 let result = searcher.think(&mut board, &limits, |result| {
-                    for line in result.uci_infos() {
+                    for line in info_lines(result, shown) {
                         send(&out, &line);
                     }
                 });
+                let mv = skill.pick(&result, &mut rng);
                 // En recherche infinie, le coup ne doit être donné qu'après
                 // `stop`, même si la recherche s'est terminée avant (mat).
                 while infinite && !stop.load(Ordering::SeqCst) {
                     thread::sleep(Duration::from_millis(1));
                 }
-                send(&out, &bestmove_line(&result));
+                send(&out, &bestmove_line(mv));
                 searcher
             })
             .expect("création du fil de recherche");
         self.search = Some(RunningSearch { handle, infinite });
+    }
+
+    /// Niveau de force demandé : d'après `UCI_Elo` si `UCI_LimitStrength`
+    /// est coché, sinon `Skill Level`.
+    fn skill(&self) -> Skill {
+        if self.limit_strength {
+            Skill::from_elo(self.uci_elo)
+        } else {
+            Skill::level(self.skill_level)
+        }
     }
 
     /// Traduit les paramètres de `go` en limites de recherche.
@@ -745,10 +804,21 @@ impl<W: Write + Send + 'static> Drop for UciEngine<W> {
 }
 
 /// Ligne `bestmove` ; `bestmove (none)` s'il n'y a aucun coup légal.
-fn bestmove_line(result: &SearchResult) -> String {
-    match result.best_move {
+fn bestmove_line(mv: Option<Move>) -> String {
+    match mv {
         Some(mv) => format!("bestmove {mv}"),
         None => "bestmove (none)".to_string(),
+    }
+}
+
+/// Lignes `info` d'un résultat, limitées aux `shown` premières variantes :
+/// un niveau de force en cherche davantage que l'option MultiPV n'en
+/// demande. Une seule : la ligne habituelle, sans rang de variante.
+fn info_lines(result: &SearchResult, shown: usize) -> Vec<String> {
+    if shown <= 1 {
+        vec![result.uci_info()]
+    } else {
+        result.uci_infos().into_iter().take(shown).collect()
     }
 }
 
@@ -830,6 +900,11 @@ mod tests {
                 "option name Clear Hash type button".to_string(),
                 "option name Threads type spin default 1 min 1 max 256".to_string(),
                 "option name MultiPV type spin default 1 min 1 max 256".to_string(),
+                "option name Skill Level type spin default 20 min 0 max 20".to_string(),
+                "option name UCI_LimitStrength type check default false".to_string(),
+                format!(
+                    "option name UCI_Elo type spin default {MIN_ELO} min {MIN_ELO} max {MAX_ELO}"
+                ),
                 "option name Move Overhead type spin default 30 min 0 max 5000".to_string(),
                 "option name Use NNUE type check default true".to_string(),
                 "option name OwnBook type check default true".to_string(),
@@ -968,6 +1043,64 @@ mod tests {
             output.lines(),
             vec!["info string invalid value for MultiPV (1 to 256)"; 3]
         );
+    }
+
+    #[test]
+    fn setoption_strength() {
+        let (mut engine, output) = engine();
+        assert_eq!(engine.skill(), Skill::full());
+        engine.handle("setoption name Skill Level value 7");
+        assert_eq!(engine.skill(), Skill::level(7));
+        // UCI_Elo ne compte qu'avec UCI_LimitStrength.
+        engine.handle(&format!("setoption name UCI_Elo value {MAX_ELO}"));
+        assert_eq!(engine.skill(), Skill::level(7));
+        engine.handle("setoption name UCI_LimitStrength value true");
+        assert_eq!(engine.skill(), Skill::from_elo(MAX_ELO));
+        engine.handle("setoption name uci_limitstrength value false");
+        assert_eq!(engine.skill(), Skill::level(7));
+        assert!(output.text().is_empty());
+        engine.handle("setoption name Skill Level value 21");
+        engine.handle(&format!("setoption name UCI_Elo value {}", MIN_ELO - 1));
+        engine.handle("setoption name UCI_LimitStrength value yes");
+        assert_eq!(
+            output.lines(),
+            [
+                "info string invalid value for Skill Level (0 to 20)".to_string(),
+                format!("info string invalid value for UCI_Elo ({MIN_ELO} to {MAX_ELO})"),
+                "info string invalid value for UCI_LimitStrength (true or false)".to_string(),
+            ]
+        );
+        assert_eq!(engine.skill(), Skill::level(7));
+    }
+
+    #[test]
+    fn a_weak_level_searches_little_and_shows_one_line() {
+        // Niveau 0 : une profondeur, quatorze candidats cherchés, mais une
+        // seule ligne `info` affichée (MultiPV vaut 1), et un coup légal.
+        let lines = run(&[
+            "setoption name Skill Level value 0",
+            "position startpos moves e2e4 e7e5",
+            "go depth 8",
+        ]);
+        let infos: Vec<&String> = lines.iter().filter(|l| l.starts_with("info")).collect();
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert!(infos[0].starts_with("info depth 1 "), "{}", infos[0]);
+        assert!(!infos[0].contains("multipv"), "{}", infos[0]);
+        let mut board = Board::startpos();
+        for mv in ["e2e4", "e7e5"] {
+            let mv = board.parse_uci_move(mv).unwrap();
+            board.make_move(mv);
+        }
+        let mv = bestmove(&lines);
+        assert!(board.parse_uci_move(&mv).is_some(), "{mv}");
+        // Avec MultiPV 3 : trois lignes affichées sur les quatorze cherchées.
+        let lines = run(&[
+            "setoption name Skill Level value 0",
+            "setoption name MultiPV value 3",
+            "go depth 8",
+        ]);
+        let infos = lines.iter().filter(|l| l.starts_with("info")).count();
+        assert_eq!(infos, 3, "{lines:#?}");
     }
 
     #[test]

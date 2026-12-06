@@ -18,6 +18,7 @@
 //! | [`eval`]     | évaluation : matériel, tables de position, structure de pions et pions passés, mobilité, paire de fous et tours sur colonne ouverte, sécurité du roi, finales |
 //! | [`nnue`]     | réseau de neurones : évaluation incrémentale en entiers, données d'entraînement ([`nnue::data`]), génération par parties contre soi-même ([`nnue::datagen`]), entraînement ([`nnue::train`]) |
 //! | [`search`]   | approfondissement itératif, fenêtres d'aspiration, alpha-bêta à fenêtre nulle, coup nul, réduction des coups tardifs, élagages près de l'horizon, extension des échecs, quiescence ; table de transposition ([`search::tt`]), ordre des coups, killers et historiques ([`search::ordering`]), évaluation des échanges ([`search::see`]) |
+//! | [`skill`]    | niveaux de force : profondeur bridée, coup tiré au sort parmi les meilleurs |
 //! | [`syzygy`]   | tables de finales Syzygy : résultat exact et distance jusqu'à la prochaine prise ou au prochain coup de pion |
 //! | [`book`]     | livres d'ouvertures : livre intégré, format Polyglot ([`book::polyglot`]) |
 //! | [`timeman`]  | gestion du temps : budget de chaque coup                   |
@@ -38,6 +39,7 @@ pub mod perft;
 pub mod rng;
 pub mod san;
 pub mod search;
+pub mod skill;
 pub mod syzygy;
 pub mod timeman;
 pub mod types;
