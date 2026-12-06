@@ -528,6 +528,42 @@ fn uci_scores() {
     assert_eq!(UciScore(mated_in(4)).to_string(), "mate -2");
     assert_eq!(UciScore(mated_in(0)).to_string(), "mate 0");
     assert!(is_mate_score(mated_in(0)) && !is_mate_score(MATE_BOUND - 1));
+    // Gains et pertes selon les tables de finales : 20 000 centipions moins
+    // leur distance en demi-coups, comme Stockfish.
+    assert_eq!(UciScore(TB_WIN).to_string(), "cp 20000");
+    assert_eq!(UciScore(TB_WIN - 3).to_string(), "cp 19997");
+    assert_eq!(UciScore(-TB_WIN + 2).to_string(), "cp -19998");
+    assert!(is_decisive(TB_WIN_BOUND) && is_decisive(mated_in(5)));
+    assert!(!is_decisive(TB_WIN_BOUND - 1) && !is_mate_score(TB_WIN));
+}
+
+#[test]
+fn tablebase_scores_of_the_root() {
+    // Classement par le seul résultat (tables WDL) : un gain que la règle
+    // des 50 coups annule vaut presque une nulle, sauf sans cette règle.
+    let wdl = |rank| tablebase_score(rank, false, true);
+    assert_eq!(wdl(MAX_DTZ), TB_WIN);
+    assert_eq!(wdl(MAX_DTZ - 101), DRAW + 2);
+    assert_eq!(wdl(0), DRAW);
+    assert_eq!(wdl(-MAX_DTZ + 101), DRAW - 2);
+    assert_eq!(wdl(-MAX_DTZ), -TB_WIN);
+    assert_eq!(tablebase_score(MAX_DTZ - 101, false, false), TB_WIN);
+    assert_eq!(tablebase_score(-MAX_DTZ + 101, false, false), -TB_WIN);
+
+    // Classement par la distance (tables DTZ) : un gain sûr vaut TB_WIN ;
+    // un gain annulé vaut de 1 à 49 centipions, d'autant plus que la
+    // distance totale (compteur des 50 coups compris) est courte.
+    let dtz = |rank| tablebase_score(rank, true, true);
+    assert_eq!(dtz(MAX_DTZ), TB_WIN);
+    assert_eq!(dtz(MAX_DTZ / 2 - 101), 49); // 101 demi-coups
+    assert_eq!(dtz(MAX_DTZ / 2 - 150), 25);
+    assert_eq!(dtz(MAX_DTZ / 2 - 1000), 1); // au moins 1 centipion
+    assert_eq!(dtz(0), DRAW);
+    assert_eq!(dtz(-MAX_DTZ / 2 + 101), -49);
+    assert_eq!(dtz(-MAX_DTZ), -TB_WIN);
+    // Sans la règle des 50 coups, tout gain est sûr.
+    assert_eq!(tablebase_score(MAX_DTZ / 2 - 150, true, false), TB_WIN);
+    assert_eq!(tablebase_score(-MAX_DTZ / 2 + 150, true, false), -TB_WIN);
 }
 
 // --- Recherche pilotée par des limites (`think`) ----------------------

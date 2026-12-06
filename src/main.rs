@@ -6,7 +6,7 @@
 //! positions de référence, benchmark, positions d'ouverture pour les tournois,
 //! génération des données d'entraînement et entraînement du réseau.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{IsTerminal, Write};
@@ -17,6 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use prime::board::Board;
+use prime::book::{self, Book};
 use prime::eval::{
     evaluate, evaluate_detailed, with_endgame_knowledge, Score, MAX_PHASE, SCALE_NORMAL,
 };
@@ -27,7 +28,9 @@ use prime::nnue::{self, HIDDEN};
 use prime::openings::{OpeningSettings, Openings};
 use prime::perft::{divide, perft, REFERENCE_POSITIONS};
 use prime::search::{Evaluator, Limits, Searcher, UciScore, MAX_DEPTH, MAX_THREADS};
-use prime::{uci, ENGINE_NAME, ENGINE_VERSION};
+use prime::syzygy::Tablebases;
+use prime::types::Color;
+use prime::{san, uci, ENGINE_NAME, ENGINE_VERSION};
 
 const USAGE: &str = "\
 Usage:
@@ -48,6 +51,17 @@ Usage:
   prime train <data> <network> [--epochs <n>] [--batch <n>] [--lr <x>] [--wdl <x>]
               [--threads <n>] [--seed <n>]
                                train a network on generated positions
+  prime syzygy <folder> [<fen> | startpos] [moves <move>...]
+                               endgame tablebase result and distance to zeroing,
+                               then every move ranked by the tables
+  prime book [--file <book.bin>] [<fen> | startpos] [moves <move>...]
+                               moves of the built-in opening book (or of a
+                               Polyglot book) in the position
+  prime book export <file>     write the built-in book as a Polyglot book
+  prime book verify [--depth <n>] [--threads <n>] [--margin <cp>] [--ends]
+                               search every move of the built-in book and report
+                               those clearly worse than the search's choice
+                               (--ends: only score the position ending each line)
   prime help                   show this help
   prime version                show the version
 
@@ -76,6 +90,8 @@ fn main() -> ExitCode {
         Some("openings") => cmd_openings(rest),
         Some("datagen") => cmd_datagen(rest),
         Some("train") => cmd_train(rest),
+        Some("syzygy") => cmd_syzygy(rest),
+        Some("book") => cmd_book(rest),
         Some("help" | "--help" | "-h") => {
             println!("{ENGINE_NAME} {ENGINE_VERSION}\n\n{USAGE}");
             ExitCode::SUCCESS
@@ -170,6 +186,246 @@ fn cmd_eval(args: &[String]) -> ExitCode {
         "Network + endgame:     {:+} cp",
         with_endgame_knowledge(&board, || network)
     );
+    ExitCode::SUCCESS
+}
+
+/// `prime syzygy <dossier> [<fen> | startpos] [moves <move>...]` : ce que les
+/// tables de finales disent de la position, puis de chaque coup (la distance
+/// d'un coup est celle de la position qui suit, du point de vue de
+/// l'adversaire, comme sur le serveur de tables de lichess).
+fn cmd_syzygy(args: &[String]) -> ExitCode {
+    let Some(folder) = args.first() else {
+        eprintln!("usage: prime syzygy <folder> [<fen> | startpos] [moves <move>...]");
+        return ExitCode::from(2);
+    };
+    let mut board = match position_from_args(&args[1..]) {
+        Ok(board) => board,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let tables = Tablebases::open(folder);
+    println!("{board}\n");
+    println!(
+        "Tables: {} WDL, {} DTZ, up to {} pieces",
+        tables.wdl_files(),
+        tables.dtz_files(),
+        tables.max_pieces()
+    );
+    let Some(wdl) = tables.probe_wdl(&mut board) else {
+        println!("Position not covered by the tables");
+        return ExitCode::SUCCESS;
+    };
+    println!("Result (side to move): {}", wdl.name());
+    match tables.probe_dtz(&mut board) {
+        Some(dtz) => println!("Distance to zeroing: {dtz} plies"),
+        None => println!("Distance to zeroing: no DTZ table"),
+    }
+    let moves: Vec<_> = board.legal_moves().iter().copied().collect();
+    if let Some((ranked, by_dtz)) = tables.rank_root_moves(&mut board, &moves, true) {
+        println!(
+            "\nMoves, best first (ranked by {}):",
+            if by_dtz { "DTZ" } else { "WDL" }
+        );
+        let mut rows: Vec<_> = ranked
+            .into_iter()
+            .map(|ranked| {
+                board.make_move(ranked.mv);
+                let wdl = tables.probe_wdl(&mut board);
+                let dtz = tables.probe_dtz(&mut board);
+                board.unmake_move(ranked.mv);
+                (ranked, wdl, dtz)
+            })
+            .collect();
+        // À rang égal (tous les gains sûrs, par exemple), la remise à zéro la
+        // plus proche d'abord : la plus grande distance vue de l'adversaire.
+        rows.sort_by_key(|(ranked, _, dtz)| (-ranked.rank, -dtz.unwrap_or(0)));
+        for (ranked, wdl, dtz) in rows {
+            let result = wdl.map_or("?", |wdl| (-wdl).name());
+            let dtz = dtz.map_or_else(|| "-".to_string(), |dtz| dtz.to_string());
+            println!("  {:<6} {result:<13} dtz {dtz}", ranked.mv.to_string());
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// `prime book …` : le livre d'ouvertures (voir `prime::book`).
+fn cmd_book(args: &[String]) -> ExitCode {
+    match args.first().map(String::as_str) {
+        Some("export") => book_export(&args[1..]),
+        Some("verify") => book_verify(&args[1..]),
+        _ => book_show(args),
+    }
+}
+
+/// `prime book [--file <book.bin>] [<fen> | startpos] [moves <move>...]` :
+/// coups du livre dans la position, avec leur part.
+fn book_show(args: &[String]) -> ExitCode {
+    let (book, args) = match args {
+        [flag, path, rest @ ..] if flag == "--file" => match Book::open(Path::new(path)) {
+            Ok(book) => (book, rest),
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        _ => (Book::builtin().clone(), args),
+    };
+    let board = match position_from_args(args) {
+        Ok(board) => board,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    println!("{board}\n");
+    let moves = book.moves(&board);
+    if moves.is_empty() {
+        println!("Position not in the book");
+        return ExitCode::SUCCESS;
+    }
+    let total: u32 = moves.iter().map(|&(_, weight)| u32::from(weight)).sum();
+    println!("Book moves:");
+    for (mv, weight) in moves {
+        println!(
+            "  {:<8} {:<6} weight {:>5}  {:>3} %",
+            san::format(&board, mv),
+            mv.to_string(),
+            weight,
+            (u32::from(weight) * 200 + total) / (2 * total)
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+/// `prime book export <file>` : le livre intégré au format Polyglot.
+fn book_export(args: &[String]) -> ExitCode {
+    let [path] = args else {
+        eprintln!("usage: prime book export <file>");
+        return ExitCode::from(2);
+    };
+    let book = Book::builtin();
+    match fs::write(path, book.to_polyglot()) {
+        Ok(()) => {
+            println!("{} entries written to {path}", book.len());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {path}: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `prime book verify [--depth <n>] [--threads <n>] [--margin <cp>] [--ends]` :
+/// cherche chaque position du livre intégré à la profondeur donnée, et
+/// signale les coups du livre que la recherche juge moins bons que son
+/// propre choix de plus de `margin` centipions. Donne aussi le score de la
+/// position où finit chaque variante, du point de vue des blancs ; avec
+/// `--ends`, seulement ce score, chaque position cherchée avec une table de
+/// transposition vide (un résultat reproductible avec un seul fil).
+fn book_verify(args: &[String]) -> ExitCode {
+    let settings =
+        parse_options(args, &["depth", "threads", "margin"], &["ends"]).and_then(|options| {
+            Ok((
+                option(&options, "depth", 16u32)?,
+                option(&options, "threads", default_threads())?,
+                option(&options, "margin", 50)?,
+                options.contains_key("ends"),
+            ))
+        });
+    let (depth, threads, margin, ends_only) = match settings {
+        Ok((depth, threads, margin, ends_only)) if (1..=MAX_DEPTH).contains(&depth) => {
+            (depth, threads, margin, ends_only)
+        }
+        Ok(_) => {
+            eprintln!("error: depth must be between 1 and {MAX_DEPTH}");
+            return ExitCode::from(2);
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let lines = match book::parse_lines(book::LINES) {
+        Ok(lines) => lines,
+        Err(err) => {
+            eprintln!("error: built-in book: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut searcher = Searcher::with_hash_mb(256);
+    searcher.set_threads(threads.clamp(1, MAX_THREADS));
+    let start = Instant::now();
+    let mut checked = HashSet::new();
+    let mut flagged = 0;
+    for line in &lines {
+        match line.side {
+            Some(Color::White) => println!("{} [White only]", line.name),
+            Some(Color::Black) => println!("{} [Black only]", line.name),
+            None => println!("{}", line.name),
+        }
+        let mut board = Board::startpos();
+        for &mv in &line.moves {
+            if !ends_only && checked.insert((board.hash(), mv)) {
+                let best = searcher.search(&mut board, depth);
+                let book_score = if best.best_move == Some(mv) {
+                    best.score
+                } else {
+                    let limits = Limits {
+                        depth: Some(depth),
+                        search_moves: vec![mv],
+                        ..Limits::default()
+                    };
+                    searcher.think(&mut board, &limits, |_| {}).score
+                };
+                let loss = best.score - book_score;
+                if loss > margin {
+                    flagged += 1;
+                    let number = board.fullmove_number();
+                    let dots = if board.side_to_move() == Color::White {
+                        "."
+                    } else {
+                        "..."
+                    };
+                    let best_move = best
+                        .best_move
+                        .map_or("-".to_string(), |best| san::format(&board, best));
+                    println!(
+                        "  {number}{dots}{}: {} against {best_move} {} ({loss} cp worse)",
+                        san::format(&board, mv),
+                        UciScore(book_score),
+                        UciScore(best.score)
+                    );
+                }
+            }
+            board.make_move(mv);
+        }
+        if ends_only {
+            searcher.clear_hash();
+        }
+        let end = searcher.search(&mut board, depth);
+        let white = match board.side_to_move() {
+            Color::White => end.score,
+            Color::Black => -end.score,
+        };
+        println!("  end of line: {} for White", UciScore(white));
+    }
+    if ends_only {
+        println!(
+            "\n{} line ends searched to depth {depth} in {}",
+            lines.len(),
+            format_duration(start.elapsed())
+        );
+    } else {
+        println!(
+            "\n{} book moves searched to depth {depth} in {}: {flagged} more than {margin} cp \
+             worse than the search's choice",
+            checked.len(),
+            format_duration(start.elapsed())
+        );
+    }
     ExitCode::SUCCESS
 }
 

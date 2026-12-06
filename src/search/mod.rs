@@ -93,6 +93,22 @@
 //! demi-coups. Le moteur préfère ainsi le mat le plus rapide, et retarde le
 //! plus possible un mat qu'il subit.
 //!
+//! Juste au-dessous des mats viennent les gains selon les tables de finales :
+//! `TB_WIN - n` pour une position gagnée atteinte à `n` demi-coups de la
+//! racine. Comme un mat, un tel score est sûr ([`is_decisive`]) : les
+//! élagages qui parient sur l'évaluation ne s'y appliquent pas.
+//!
+//! # Tables de finales
+//!
+//! Avec des tables Syzygy ([`Searcher::set_tablebases`], voir
+//! [`crate::syzygy`]), une racine qui y figure n'est cherchée que parmi ses
+//! meilleurs coups selon les tables, et son score est leur verdict. Avec les
+//! tables de distance (DTZ), ces coups gardent le gain dans les limites de la
+//! règle des 50 coups : la recherche choisit parmi eux sans consulter les
+//! tables plus loin. Sinon, la recherche consulte les tables de résultat
+//! (WDL) dans l'arbre, après chaque prise ou coup de pion qui mène à une
+//! position assez simple : un gain ou une perte connus coupent la recherche.
+//!
 //! # Nulles
 //!
 //! Une position déjà rencontrée (dans la partie ou dans l'arbre) vaut nulle dès
@@ -117,6 +133,7 @@ use crate::board::Board;
 use crate::eval::{self, Value};
 use crate::moves::{Move, MoveList};
 use crate::nnue::{self, Network, NnueStack};
+use crate::syzygy::{Tablebases, MAX_DTZ};
 use ordering::{
     is_tactical, ContinuationHistory, History, HistoryView, Killers, MovePicker, PieceTo,
     NO_KILLERS,
@@ -164,8 +181,31 @@ pub fn is_mate_score(score: Value) -> bool {
     score.abs() >= MATE_BOUND
 }
 
+/// Score d'une position gagnée selon les tables de finales, atteinte à la
+/// racine : au-dessus de toute évaluation, au-dessous de tout mat. Comme
+/// pour les mats, on retranche la distance à la racine, pour préférer le
+/// chemin le plus court vers le gain.
+pub const TB_WIN: Value = MATE_BOUND - 1;
+
+/// Tout score au-delà (en valeur absolue) est un gain ou une perte sûrs :
+/// selon les tables, ou par un mat.
+pub const TB_WIN_BOUND: Value = TB_WIN - MAX_PLY as Value;
+
+// L'évaluation du réseau n'atteint pas les scores sûrs (l'évaluation
+// classique, bornée par le matériel, en reste encore plus loin).
+const _: () = assert!(TB_WIN_BOUND > nnue::MAX_EVAL);
+
+/// Vrai si `score` annonce un résultat sûr : mat, ou gain ou perte selon les
+/// tables de finales.
+#[inline]
+pub fn is_decisive(score: Value) -> bool {
+    score.abs() >= TB_WIN_BOUND
+}
+
 /// Score au format UCI : `cp <centipions>`, ou `mate <coups>` pour un mat
-/// (coups entiers, négatif quand le camp au trait est maté).
+/// (coups entiers, négatif quand le camp au trait est maté). Un gain selon
+/// les tables de finales s'affiche comme Stockfish l'affiche : 20 000
+/// centipions, moins sa distance en demi-coups.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct UciScore(pub Value);
 
@@ -179,6 +219,10 @@ impl fmt::Display for UciScore {
             // Maté en n demi-coups (n pair) : n / 2 coups ; « mate 0 » quand
             // le camp au trait est déjà maté.
             write!(f, "mate {}", -((MATE + score) / 2))
+        } else if score >= TB_WIN_BOUND {
+            write!(f, "cp {}", 20_000 - (TB_WIN - score))
+        } else if score <= -TB_WIN_BOUND {
+            write!(f, "cp {}", -20_000 + (TB_WIN + score))
         } else {
             write!(f, "cp {score}")
         }
@@ -206,6 +250,8 @@ pub struct SearchResult {
     pub elapsed: Duration,
     /// Remplissage de la table de transposition, en pour mille.
     pub hashfull: u32,
+    /// Positions trouvées dans les tables de finales, par tous les fils.
+    pub tb_hits: u64,
     /// Variante principale : la suite de coups attendue des deux camps.
     pub pv: Vec<Move>,
 }
@@ -220,18 +266,22 @@ impl SearchResult {
     }
 
     /// Ligne `info` du protocole UCI décrivant ce résultat. Le champ `pv` est
-    /// omis s'il n'y a aucun coup (mat ou pat).
+    /// omis s'il n'y a aucun coup (mat ou pat), le champ `tbhits` si aucune
+    /// position n'a été trouvée dans les tables de finales.
     pub fn uci_info(&self) -> String {
         let mut line = format!(
-            "info depth {} seldepth {} score {} nodes {} nps {} hashfull {} time {}",
+            "info depth {} seldepth {} score {} nodes {} nps {} hashfull {}",
             self.depth,
             self.seldepth,
             UciScore(self.score),
             self.nodes,
             self.nps(),
             self.hashfull,
-            self.elapsed.as_millis()
         );
+        if self.tb_hits > 0 {
+            let _ = write!(line, " tbhits {}", self.tb_hits);
+        }
+        let _ = write!(line, " time {}", self.elapsed.as_millis());
         if !self.pv.is_empty() {
             line.push_str(" pv");
             for mv in &self.pv {
@@ -300,6 +350,11 @@ impl PvTable {
 /// Le temps n'est consulté que tous les `TIME_CHECK_INTERVAL` nœuds :
 /// `Instant::now` coûte bien plus cher que la visite d'un nœud.
 const TIME_CHECK_INTERVAL: u64 = 1024;
+
+/// Un résultat des tables de finales est enregistré dans la table de
+/// transposition comme celui d'une recherche plus profonde de
+/// `TB_DEPTH_BONUS` demi-coups : il vaut mieux qu'une recherche ordinaire.
+const TB_DEPTH_BONUS: u32 = 6;
 
 /// Profondeur minimale pour tenter l'élagage par coup nul.
 const NULL_MOVE_MIN_DEPTH: u32 = 3;
@@ -451,8 +506,79 @@ pub struct Searcher {
     late_move_reductions: bool,
     forward_pruning: bool,
     extensions: bool,
+    /// Tables de finales (option `SyzygyPath`), et réglages de leur
+    /// consultation.
+    tablebases: Option<Arc<Tablebases>>,
+    syzygy: SyzygySettings,
     /// Ordre d'arrêt, partagé avec le fil qui lit les commandes UCI.
     stop: Arc<AtomicBool>,
+}
+
+/// Réglages de la consultation des tables de finales, sous les noms des
+/// options UCI de Stockfish, que les interfaces connaissent.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SyzygySettings {
+    /// Profondeur restante minimale pour consulter les tables dans l'arbre,
+    /// quand la position a autant de pièces que la limite
+    /// (`SyzygyProbeDepth`).
+    pub probe_depth: u32,
+    /// Nombre maximal de pièces, rois compris, des positions consultées
+    /// (`SyzygyProbeLimit`).
+    pub probe_limit: usize,
+    /// La règle des 50 coups s'applique (`Syzygy50MoveRule`) : un gain
+    /// qu'elle annule ne vaut guère plus qu'une nulle.
+    pub rule50: bool,
+}
+
+impl Default for SyzygySettings {
+    fn default() -> SyzygySettings {
+        SyzygySettings {
+            probe_depth: 1,
+            probe_limit: 7,
+            rule50: true,
+        }
+    }
+}
+
+/// Score de la racine d'après le rang de ses meilleurs coups dans les
+/// tables (voir [`Tablebases::rank_root_moves`]) : un gain sûr vaut
+/// [`TB_WIN`] ; un gain que la règle des 50 coups annule vaut de 1 à 49
+/// centipions, d'autant plus qu'il est proche ; de même pour les pertes.
+fn tablebase_score(rank: i32, by_dtz: bool, rule50: bool) -> Value {
+    if !by_dtz {
+        // Classement par le seul résultat.
+        return match rank {
+            rank if rank >= MAX_DTZ => TB_WIN,
+            rank if rank > 0 => {
+                if rule50 {
+                    DRAW + 2
+                } else {
+                    TB_WIN
+                }
+            }
+            0 => DRAW,
+            rank if rank > -MAX_DTZ => {
+                if rule50 {
+                    DRAW - 2
+                } else {
+                    -TB_WIN
+                }
+            }
+            _ => -TB_WIN,
+        };
+    }
+    let bound = if rule50 { MAX_DTZ / 2 - 100 } else { 1 };
+    if rank >= bound {
+        TB_WIN
+    } else if rank > 0 {
+        (rank - (MAX_DTZ / 2 - 200)).max(3) * 100 / 200
+    } else if rank == 0 {
+        DRAW
+    } else if rank > -bound {
+        (rank + (MAX_DTZ / 2 - 200)).min(-3) * 100 / 200
+    } else {
+        -TB_WIN
+    }
 }
 
 impl Searcher {
@@ -473,8 +599,20 @@ impl Searcher {
             late_move_reductions: true,
             forward_pruning: true,
             extensions: true,
+            tablebases: None,
+            syzygy: SyzygySettings::default(),
             stop: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Tables de finales à consulter (`None` : aucune).
+    pub fn set_tablebases(&mut self, tablebases: Option<Arc<Tablebases>>) {
+        self.tablebases = tablebases;
+    }
+
+    /// Réglages de la consultation des tables de finales.
+    pub fn set_syzygy_settings(&mut self, settings: SyzygySettings) {
+        self.syzygy = settings;
     }
 
     /// Change la taille de la table de transposition (qui est vidée).
@@ -564,18 +702,63 @@ impl Searcher {
         let start = Instant::now();
         self.tt.new_search();
         let threads = self.threads;
+        let mut root_moves = root_moves(board, limits);
+
+        // Tables de finales : jusqu'à combien de pièces les consulter dans
+        // l'arbre, et à quelle profondeur. Si la racine y figure, seuls ses
+        // meilleurs coups selon les tables sont cherchés ; avec les tables de
+        // distance, le gain est alors assuré sans les consulter dans l'arbre.
+        let tablebases = self.tablebases.as_deref();
+        let mut tb_cardinality = 0;
+        let mut tb_probe_depth = self.syzygy.probe_depth;
+        let mut root_tb_score = None;
+        let mut root_tb_hits = 0;
+        if let Some(tables) = tablebases {
+            tb_cardinality = self.syzygy.probe_limit;
+            if tb_cardinality > tables.max_pieces() {
+                tb_cardinality = tables.max_pieces();
+                tb_probe_depth = 0;
+            }
+            let pieces = board.occupied().count_ones() as usize;
+            let moves: Vec<Move> = root_moves.iter().copied().collect();
+            let ranked = if pieces <= tb_cardinality {
+                tables.rank_root_moves(board, &moves, self.syzygy.rule50)
+            } else {
+                None
+            };
+            if let Some((ranked, by_dtz)) = ranked {
+                let best = ranked[0].rank;
+                root_moves.clear();
+                for ranked in ranked.iter().filter(|ranked| ranked.rank == best) {
+                    root_moves.push(ranked.mv);
+                }
+                let score = tablebase_score(best, by_dtz, self.syzygy.rule50);
+                root_tb_score = Some(score);
+                root_tb_hits = moves.len() as u64;
+                if by_dtz || score <= DRAW {
+                    tb_cardinality = 0;
+                }
+            }
+        }
+
         let shared = Shared {
             tt: &self.tt,
             stop: &self.stop,
             abort: AtomicBool::new(false),
             limits,
-            root_moves: root_moves(board, limits),
+            root_moves,
             helper_nodes: (1..threads).map(|_| NodeCounter::default()).collect(),
             evaluator: self.evaluator,
             null_move_pruning: self.null_move_pruning,
             late_move_reductions: self.late_move_reductions,
             forward_pruning: self.forward_pruning,
             extensions: self.extensions,
+            tablebases,
+            tb_cardinality,
+            tb_probe_depth,
+            tb_rule50: self.syzygy.rule50,
+            root_tb_score,
+            tb_hits: NodeCounter(AtomicU64::new(root_tb_hits)),
             start,
         };
         if threads == 1 {
@@ -615,8 +798,9 @@ fn root_moves(board: &Board, limits: &Limits) -> MoveList {
     }
 }
 
-/// Compteur de nœuds d'un fil auxiliaire, seul sur sa ligne de cache : les
-/// fils qui écrivent dans des compteurs voisins ne se gênent pas.
+/// Compteur seul sur sa ligne de cache (nœuds d'un fil auxiliaire,
+/// consultations des tables de finales) : les fils qui écrivent dans des
+/// compteurs voisins, ou lisent les champs voisins, ne se gênent pas.
 #[derive(Default)]
 #[repr(align(64))]
 struct NodeCounter(AtomicU64);
@@ -638,6 +822,19 @@ struct Shared<'a> {
     late_move_reductions: bool,
     forward_pruning: bool,
     extensions: bool,
+    /// Tables de finales.
+    tablebases: Option<&'a Tablebases>,
+    /// Nombre de pièces jusqu'auquel les tables sont consultées dans l'arbre
+    /// (0 : jamais), et profondeur restante minimale pour le faire à la limite.
+    tb_cardinality: usize,
+    tb_probe_depth: u32,
+    /// La règle des 50 coups s'applique.
+    tb_rule50: bool,
+    /// Score de la racine selon les tables, quand elle y figure.
+    root_tb_score: Option<Value>,
+    /// Consultations des tables qui ont abouti, par tous les fils (seules
+    /// sur leur ligne de cache, comme les nœuds des fils auxiliaires).
+    tb_hits: NodeCounter,
     /// Début de la recherche.
     start: Instant,
 }
@@ -753,6 +950,12 @@ impl<'a> Worker<'a> {
                 break; // interrompue avant d'avoir fini son premier coup
             };
             let pv = self.pv.line(0).to_vec();
+            // Racine dans les tables de finales : leur verdict fait foi, sauf
+            // si la recherche a trouvé un mat.
+            let score = match self.shared.root_tb_score {
+                Some(tb_score) if !is_mate_score(score) => tb_score,
+                _ => score,
+            };
             let result = SearchResult {
                 best_move: pv.first().copied(),
                 score,
@@ -761,6 +964,7 @@ impl<'a> Worker<'a> {
                 nodes: self.total_nodes(),
                 elapsed: self.shared.start.elapsed(),
                 hashfull: self.tt.hashfull(),
+                tb_hits: self.shared.tb_hits.0.load(Ordering::Relaxed),
                 pv,
             };
             report(&result);
@@ -816,7 +1020,7 @@ impl<'a> Worker<'a> {
         self.root_depth = depth;
         let mut window = ASPIRATION_WINDOW;
         let (mut alpha, mut beta) = match self.previous_score {
-            Some(score) if depth >= ASPIRATION_MIN_DEPTH && !is_mate_score(score) => {
+            Some(score) if depth >= ASPIRATION_MIN_DEPTH && !is_decisive(score) => {
                 (score - window, score + window)
             }
             _ => (-INFINITY, INFINITY),
@@ -841,7 +1045,7 @@ impl<'a> Worker<'a> {
                 return Some(score);
             }
             window += window / 2;
-            if window > ASPIRATION_MAX_WINDOW || is_mate_score(score) {
+            if window > ASPIRATION_MAX_WINDOW || is_decisive(score) {
                 alpha = -INFINITY;
                 beta = INFINITY;
             }
@@ -963,6 +1167,46 @@ impl<'a> Worker<'a> {
         }
     }
 
+    /// Consulte les tables de finales hors de la racine, juste après un coup
+    /// qui remet le compteur des 50 coups à zéro : les tables supposent un
+    /// compteur nul. Renvoie le score de la position et sa nature : un gain
+    /// vaut `TB_WIN - ply` (borne inférieure : un mat ferait mieux), une
+    /// perte `-TB_WIN + ply` (borne supérieure), une nulle 0. Avec la règle
+    /// des 50 coups, un gain qu'elle annule vaut 2, une perte qu'elle sauve
+    /// -2 : presque des nulles.
+    ///
+    /// À la limite de pièces, les tables ne sont consultées qu'à partir de la
+    /// profondeur restante `SyzygyProbeDepth`.
+    fn probe_tablebases(
+        &self,
+        board: &mut Board,
+        depth: u32,
+        ply: usize,
+    ) -> Option<(Value, Bound)> {
+        let shared = self.shared;
+        let tables = shared.tablebases?;
+        let pieces = board.occupied().count_ones() as usize;
+        if ply == 0
+            || pieces > shared.tb_cardinality
+            || (pieces == shared.tb_cardinality && depth < shared.tb_probe_depth)
+            || board.halfmove_clock() != 0
+            || !board.castling_rights().is_empty()
+        {
+            return None;
+        }
+        let wdl = tables.probe_wdl(board)? as Value;
+        shared.tb_hits.0.fetch_add(1, Ordering::Relaxed);
+        let draw = Value::from(shared.tb_rule50);
+        let win = TB_WIN - ply as Value;
+        Some(if wdl < -draw {
+            (-win, Bound::Upper)
+        } else if wdl > draw {
+            (win, Bound::Lower)
+        } else {
+            (DRAW + 2 * wdl * draw, Bound::Exact)
+        })
+    }
+
     /// Début commun à tous les nœuds : comptage, arrêt et règles de nulle.
     /// Renvoie le score du nœud s'il est connu sans recherche.
     #[inline]
@@ -1011,6 +1255,7 @@ impl<'a> Worker<'a> {
             return score;
         }
         let pv_node = beta - alpha > 1;
+        let original_alpha = alpha;
 
         // Table de transposition : le coup connu sera essayé en premier, et
         // un score assez profond peut couper la recherche. Un score exact à
@@ -1028,6 +1273,33 @@ impl<'a> Worker<'a> {
                 };
                 if cutoff {
                     return hit.score;
+                }
+            }
+        }
+
+        // Tables de finales : le résultat d'une position assez simple. Une
+        // nulle coupe toujours, un gain ou une perte s'il sort de la fenêtre ;
+        // sinon, sur la variante principale, il borne le score du nœud : un
+        // gain ne peut valoir moins, une perte plus.
+        let mut tb_floor = -INFINITY;
+        let mut tb_ceiling = INFINITY;
+        if let Some((score, bound)) = self.probe_tablebases(board, depth, ply) {
+            let cutoff = match bound {
+                Bound::Exact => true,
+                Bound::Lower => score >= beta,
+                Bound::Upper => score <= alpha,
+            };
+            if cutoff {
+                let depth = (depth + TB_DEPTH_BONUS).min(MAX_DEPTH);
+                self.tt.store(hash, None, score, depth, bound, ply);
+                return score;
+            }
+            if pv_node {
+                if bound == Bound::Lower {
+                    tb_floor = score;
+                    alpha = alpha.max(score);
+                } else {
+                    tb_ceiling = score;
                 }
             }
         }
@@ -1072,7 +1344,7 @@ impl<'a> Worker<'a> {
         let eval = match tt_hit {
             Some(hit)
                 if !in_check
-                    && !is_mate_score(hit.score)
+                    && !is_decisive(hit.score)
                     && match hit.bound {
                         Bound::Exact => true,
                         Bound::Lower => hit.score > static_eval,
@@ -1100,7 +1372,7 @@ impl<'a> Worker<'a> {
             && !pv_node
             && !in_check
             && depth <= RFP_MAX_DEPTH
-            && !is_mate_score(beta)
+            && !is_decisive(beta)
             && eval - RFP_MARGIN * (depth - u32::from(improving)) as Value >= beta
         {
             return (eval + beta) / 2;
@@ -1119,7 +1391,7 @@ impl<'a> Worker<'a> {
             && depth >= NULL_MOVE_MIN_DEPTH
             && board.last_move() != Some(Move::NULL)
             && board.has_non_pawn_material(board.side_to_move())
-            && !is_mate_score(beta)
+            && !is_decisive(beta)
             && eval >= beta
         {
             let reduced = depth.saturating_sub(null_move_reduction(depth, eval - beta));
@@ -1131,9 +1403,10 @@ impl<'a> Worker<'a> {
                 return DRAW;
             }
             if score >= beta {
-                // Un mat vu après un coup nul n'est pas prouvé (le coup nul
-                // n'est pas un vrai coup) : on s'en tient à bêta.
-                return if is_mate_score(score) { beta } else { score };
+                // Un mat (ou un gain des tables) vu après un coup nul n'est
+                // pas prouvé (le coup nul n'est pas un vrai coup) : on s'en
+                // tient à bêta.
+                return if is_decisive(score) { beta } else { score };
             }
         }
 
@@ -1145,7 +1418,6 @@ impl<'a> Worker<'a> {
         };
         let killers = self.killers.get(ply);
         let picker = MovePicker::new(board, &moves, first, killers, &self.history_view(ply));
-        let original_alpha = alpha;
         let mut best = -INFINITY;
         let mut best_move = None;
         // Coups tranquilles déjà cherchés sans provoquer de coupure.
@@ -1163,7 +1435,7 @@ impl<'a> Worker<'a> {
                 quiets_seen += 1;
             }
             let gives_check = board.gives_check(mv);
-            if prune_moves && !gives_check && best > -MATE_BOUND {
+            if prune_moves && !gives_check && best > -TB_WIN_BOUND {
                 // Passé un certain nombre de coups tranquilles, les suivants,
                 // que le tri juge les moins prometteurs, ne sont plus cherchés.
                 if quiet
@@ -1276,6 +1548,7 @@ impl<'a> Worker<'a> {
             }
         }
 
+        let best = best.max(tb_floor).min(tb_ceiling);
         let bound = if best >= beta {
             Bound::Lower
         } else if best > original_alpha {

@@ -229,6 +229,12 @@ engine1=(-engine "cmd=$bin1" "name=$name1")
 ((threads1 == 1)) || engine1+=("option.Threads=$threads1")
 engine2=(-engine "cmd=$bin2" "name=$name2")
 ((threads2 == 1)) || engine2+=("option.Threads=$threads2")
+# Le livre d'ouvertures (v1.3) est coupé : les parties partent des positions
+# du fichier EPD, et la mesure porte sur la recherche. Il n'est coupé que
+# chez les moteurs qui ont l'option : cutechess-cli se plaindrait des autres.
+has_option() { [[ $(printf 'uci\nquit\n' | "$1" 2>/dev/null) == *"option name $2 "* ]]; }
+! has_option "$bin1" OwnBook || engine1+=("option.OwnBook=false")
+! has_option "$bin2" OwnBook || engine2+=("option.OwnBook=false")
 # Options UCI données par --option1 et --option2 (« ${tableau[@]+…} » : un
 # tableau vide n'est pas une erreur avec set -u, même dans les vieux bash).
 for option in ${options1[@]+"${options1[@]}"}; do engine1+=("option.$option"); done

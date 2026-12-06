@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::eval::Value;
 use crate::moves::Move;
-use crate::search::MATE_BOUND;
+use crate::search::TB_WIN_BOUND;
 
 /// Taille par défaut de la table, en mégaoctets (option UCI `Hash`).
 pub const DEFAULT_HASH_MB: usize = 16;
@@ -129,13 +129,14 @@ pub struct TtHit {
     pub bound: Bound,
 }
 
-/// Les scores de mat sont comptés depuis la racine (`MATE - n`). Dans la
-/// table, ils sont comptés depuis la position elle-même, pour rester justes
-/// quand elle est retrouvée à une autre distance de la racine.
+/// Les scores de mat (et de gain selon les tables de finales) sont comptés
+/// depuis la racine (`MATE - n`). Dans la table, ils sont comptés depuis la
+/// position elle-même, pour rester justes quand elle est retrouvée à une
+/// autre distance de la racine.
 fn score_to_tt(score: Value, ply: usize) -> i16 {
-    let score = if score >= MATE_BOUND {
+    let score = if score >= TB_WIN_BOUND {
         score + ply as Value
-    } else if score <= -MATE_BOUND {
+    } else if score <= -TB_WIN_BOUND {
         score - ply as Value
     } else {
         score
@@ -145,9 +146,9 @@ fn score_to_tt(score: Value, ply: usize) -> i16 {
 
 fn score_from_tt(score: i16, ply: usize) -> Value {
     let score = Value::from(score);
-    if score >= MATE_BOUND {
+    if score >= TB_WIN_BOUND {
         score - ply as Value
-    } else if score <= -MATE_BOUND {
+    } else if score <= -TB_WIN_BOUND {
         score + ply as Value
     } else {
         score

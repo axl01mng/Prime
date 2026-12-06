@@ -228,6 +228,22 @@ impl Board {
             .any(|plies_ago| self.history[self.history.len() - plies_ago].hash == self.hash)
     }
 
+    /// Vrai si une position, la position courante ou une autre, s'est déjà
+    /// répétée depuis la dernière prise ou le dernier coup de pion.
+    pub fn has_repeated(&self) -> bool {
+        let reversible = (self.halfmove_clock as usize).min(self.history.len());
+        // Hash de la position d'il y a `plies_ago` demi-coups.
+        let hash = |plies_ago: usize| match plies_ago {
+            0 => self.hash,
+            _ => self.history[self.history.len() - plies_ago].hash,
+        };
+        (0..=reversible).any(|later| {
+            (later + 4..=reversible)
+                .step_by(2)
+                .any(|earlier| hash(earlier) == hash(later))
+        })
+    }
+
     /// Hash Zobrist recalculé entièrement. Le hash courant est maintenu
     /// incrémentalement ; les deux doivent toujours coïncider.
     pub fn compute_hash(&self) -> u64 {

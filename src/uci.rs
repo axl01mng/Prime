@@ -29,17 +29,40 @@
 //! - `Move Overhead` : le temps (en millisecondes) réservé à chaque coup pour
 //!   la latence entre le moteur et l'interface ;
 //! - `Use NNUE` : évaluation par le réseau intégré (par défaut), ou par
-//!   l'évaluation classique.
+//!   l'évaluation classique ;
+//! - `OwnBook` : jouer les coups du livre d'ouvertures tant que la position y
+//!   figure (par défaut). Le livre ne répond qu'aux coups de partie (`go`
+//!   avec une pendule ou `movetime`) : une analyse cherche toujours ;
+//! - `Book File` : un livre au format Polyglot, à la place du livre intégré
+//!   (voir [`crate::book`]) ;
+//! - `SyzygyPath` : dossier des tables de finales Syzygy (plusieurs dossiers
+//!   séparés par `;` sous Windows, par `:` ailleurs ; vide : aucune table) ;
+//! - `SyzygyProbeDepth` : profondeur restante minimale pour consulter les
+//!   tables dans l'arbre, quand la position a autant de pièces que la
+//!   limite ;
+//! - `Syzygy50MoveRule` : un gain que la règle des 50 coups annule compte
+//!   (presque) comme une nulle ;
+//! - `SyzygyProbeLimit` : nombre maximal de pièces, rois compris, des
+//!   positions consultées.
+//!
+//! Les options des tables de finales portent les noms de Stockfish, que les
+//! interfaces connaissent (voir [`crate::syzygy`]).
 
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::board::Board;
+use crate::book::Book;
+use crate::rng::Rng;
 use crate::search::tt::{DEFAULT_HASH_MB, MAX_HASH_MB};
-use crate::search::{Evaluator, Limits, SearchResult, Searcher, MAX_DEPTH, MAX_THREADS};
+use crate::search::{
+    Evaluator, Limits, SearchResult, Searcher, SyzygySettings, MAX_DEPTH, MAX_THREADS,
+};
+use crate::syzygy::Tablebases;
 use crate::timeman::{clock_budget, movetime_budget};
 use crate::types::Color;
 use crate::{ENGINE_AUTHOR, ENGINE_NAME, ENGINE_VERSION};
@@ -49,6 +72,21 @@ const DEFAULT_MOVE_OVERHEAD: u64 = 30;
 
 /// Valeur maximale de l'option `Move Overhead`, en millisecondes.
 const MAX_MOVE_OVERHEAD: u64 = 5_000;
+
+/// Graine du tirage des coups du livre : l'horloge, pour que Prime varie ses
+/// ouvertures d'une partie à l'autre.
+fn clock_seed() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as u64)
+}
+
+/// Valeur maximale de l'option `SyzygyProbeDepth`.
+const MAX_SYZYGY_PROBE_DEPTH: u32 = 100;
+
+/// Valeur maximale de l'option `SyzygyProbeLimit` : les plus grandes tables
+/// Syzygy ont 7 pièces.
+const MAX_SYZYGY_PROBE_LIMIT: usize = 7;
 
 /// Boucle principale : lit les commandes sur l'entrée standard jusqu'à `quit`.
 ///
@@ -149,6 +187,18 @@ impl GoCommand {
         Ok(go)
     }
 
+    /// Vrai si la commande demande un coup de partie : à la pendule ou en un
+    /// temps donné, sans autre limite ni restriction des coups. Le livre
+    /// d'ouvertures ne répond qu'à celle-là : une analyse doit chercher.
+    fn wants_a_game_move(&self) -> bool {
+        (self.white_time.is_some() || self.black_time.is_some() || self.move_time.is_some())
+            && !self.infinite
+            && self.depth.is_none()
+            && self.nodes.is_none()
+            && self.mate.is_none()
+            && self.search_moves.is_empty()
+    }
+
     /// Vrai si la commande ne fixe aucune limite : la recherche dure alors
     /// jusqu'à `stop`, comme avec `infinite`.
     fn is_unlimited(&self) -> bool {
@@ -197,6 +247,16 @@ pub struct UciEngine<W: Write + Send + 'static> {
     threads: usize,
     /// Évaluation par le réseau (option `Use NNUE`).
     use_nnue: bool,
+    /// Tables de finales (option `SyzygyPath`), et réglages de leur
+    /// consultation (les autres options `Syzygy…`).
+    tablebases: Option<Arc<Tablebases>>,
+    syzygy: SyzygySettings,
+    /// Livre d'ouvertures : utilisé ou non (option `OwnBook`), et lequel
+    /// (option `Book File` ; `None` : le livre intégré).
+    own_book: bool,
+    book: Option<Book>,
+    /// Tirage au sort des coups du livre.
+    rng: Rng,
     /// Moteur de recherche au repos ; pendant une recherche, il est prêté au
     /// fil de recherche, qui le rend en se terminant.
     searcher: Option<Searcher>,
@@ -217,6 +277,11 @@ impl<W: Write + Send + 'static> UciEngine<W> {
             clear_hash_pending: false,
             threads: 1,
             use_nnue: true,
+            tablebases: None,
+            syzygy: SyzygySettings::default(),
+            own_book: true,
+            book: None,
+            rng: Rng::new(clock_seed()),
             stop: searcher.stop_flag(),
             searcher: Some(searcher),
             search: None,
@@ -282,6 +347,22 @@ impl<W: Write + Send + 'static> UciEngine<W> {
             "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD} min 0 max {MAX_MOVE_OVERHEAD}"
         ));
         self.send("option name Use NNUE type check default true");
+        self.send("option name OwnBook type check default true");
+        self.send("option name Book File type string default <empty>");
+        self.send("option name SyzygyPath type string default <empty>");
+        let defaults = SyzygySettings::default();
+        self.send(&format!(
+            "option name SyzygyProbeDepth type spin default {} min 1 max {MAX_SYZYGY_PROBE_DEPTH}",
+            defaults.probe_depth
+        ));
+        self.send(&format!(
+            "option name Syzygy50MoveRule type check default {}",
+            defaults.rule50
+        ));
+        self.send(&format!(
+            "option name SyzygyProbeLimit type spin default {} min 0 max {MAX_SYZYGY_PROBE_LIMIT}",
+            defaults.probe_limit
+        ));
         self.send("uciok");
     }
 
@@ -292,9 +373,13 @@ impl<W: Write + Send + 'static> UciEngine<W> {
             self.send("info string expected: setoption name <name> [value <value>]");
             return;
         };
+        // Une valeur vide (« value » en fin de ligne) est une chaîne vide.
         let (name, value) = match rest.split_once(" value ") {
             Some((name, value)) => (name.trim(), Some(value.trim())),
-            None => (rest.trim(), None),
+            None => match rest.strip_suffix(" value") {
+                Some(name) => (name.trim(), Some("")),
+                None => (rest.trim(), None),
+            },
         };
         if name.eq_ignore_ascii_case("Move Overhead") {
             match value.and_then(|value| value.parse::<u64>().ok()) {
@@ -338,20 +423,107 @@ impl<W: Write + Send + 'static> UciEngine<W> {
                 }
             }
             self.apply_pending_options();
+        } else if name.eq_ignore_ascii_case("OwnBook") {
+            match value.map(str::to_ascii_lowercase).as_deref() {
+                Some("true") => self.own_book = true,
+                Some("false") => self.own_book = false,
+                _ => self.send("info string invalid value for OwnBook (true or false)"),
+            }
+        } else if name.eq_ignore_ascii_case("Book File") {
+            self.set_book_file(value.unwrap_or(""));
+        } else if name.eq_ignore_ascii_case("SyzygyPath") {
+            self.set_syzygy_path(value.unwrap_or(""));
+            self.apply_pending_options();
+        } else if name.eq_ignore_ascii_case("SyzygyProbeDepth") {
+            match value.and_then(|value| value.parse::<u32>().ok()) {
+                Some(depth) if (1..=MAX_SYZYGY_PROBE_DEPTH).contains(&depth) => {
+                    self.syzygy.probe_depth = depth;
+                    self.apply_pending_options();
+                }
+                _ => self.send(&format!(
+                    "info string invalid value for SyzygyProbeDepth (1 to {MAX_SYZYGY_PROBE_DEPTH})"
+                )),
+            }
+        } else if name.eq_ignore_ascii_case("Syzygy50MoveRule") {
+            match value.map(str::to_ascii_lowercase).as_deref() {
+                Some("true") => self.syzygy.rule50 = true,
+                Some("false") => self.syzygy.rule50 = false,
+                _ => {
+                    self.send("info string invalid value for Syzygy50MoveRule (true or false)");
+                    return;
+                }
+            }
+            self.apply_pending_options();
+        } else if name.eq_ignore_ascii_case("SyzygyProbeLimit") {
+            match value.and_then(|value| value.parse::<usize>().ok()) {
+                Some(limit) if limit <= MAX_SYZYGY_PROBE_LIMIT => {
+                    self.syzygy.probe_limit = limit;
+                    self.apply_pending_options();
+                }
+                _ => self.send(&format!(
+                    "info string invalid value for SyzygyProbeLimit (0 to {MAX_SYZYGY_PROBE_LIMIT})"
+                )),
+            }
         } else {
             self.send(&format!("info string unknown option: {name}"));
         }
     }
 
+    /// Option `Book File` : un livre au format Polyglot remplace le livre
+    /// intégré. Vide, ou `<empty>` : le livre intégré. Un fichier illisible
+    /// est signalé, et le livre intégré reste en place.
+    fn set_book_file(&mut self, path: &str) {
+        self.book = None;
+        if path.is_empty() || path == "<empty>" {
+            return;
+        }
+        match Book::open(Path::new(path)) {
+            Ok(book) => {
+                self.send(&format!(
+                    "info string Book File {path}: {} entries",
+                    book.len()
+                ));
+                self.book = Some(book);
+            }
+            Err(err) => self.send(&format!("info string cannot read the book: {err}")),
+        }
+    }
+
+    /// Option `SyzygyPath` : répertorie les tables des dossiers donnés (les
+    /// fichiers ne sont ouverts qu'à leur première consultation) et dit
+    /// combien il y en a. Vide, ou `<empty>` comme l'envoient certaines
+    /// interfaces : aucune table.
+    fn set_syzygy_path(&mut self, path: &str) {
+        if path.is_empty() || path == "<empty>" {
+            self.tablebases = None;
+            return;
+        }
+        let tablebases = Tablebases::open(path);
+        if tablebases.wdl_files() == 0 {
+            self.send(&format!("info string no tablebase files found in {path}"));
+            self.tablebases = None;
+            return;
+        }
+        self.send(&format!(
+            "info string Found {} WDL and {} DTZ tablebase files (up to {} pieces)",
+            tablebases.wdl_files(),
+            tablebases.dtz_files(),
+            tablebases.max_pieces()
+        ));
+        self.tablebases = Some(Arc::new(tablebases));
+    }
+
     /// Applique au moteur de recherche les options de la table de
-    /// transposition, le nombre de fils et l'évaluation. Pendant une
-    /// recherche (ce que la norme UCI ne prévoit pas), elles attendent
-    /// qu'elle se termine.
+    /// transposition, le nombre de fils, l'évaluation et les tables de
+    /// finales. Pendant une recherche (ce que la norme UCI ne prévoit pas),
+    /// elles attendent qu'elle se termine.
     fn apply_pending_options(&mut self) {
         let Some(searcher) = self.searcher.as_mut() else {
             return;
         };
         searcher.set_threads(self.threads);
+        searcher.set_tablebases(self.tablebases.clone());
+        searcher.set_syzygy_settings(self.syzygy);
         searcher.set_evaluator(if self.use_nnue {
             Evaluator::embedded()
         } else {
@@ -431,6 +603,20 @@ impl<W: Write + Send + 'static> UciEngine<W> {
         };
         // Une recherche précédente non arrêtée donne son coup d'abord.
         self.stop_search();
+
+        // Un coup de partie se prend dans le livre, tant que la position y
+        // figure.
+        if self.own_book && go.wants_a_game_move() {
+            let book = match &self.book {
+                Some(book) => book,
+                None => Book::builtin(),
+            };
+            if let Some(mv) = book.pick(&self.board, &mut self.rng) {
+                self.send(&format!("info string book move {mv}"));
+                self.send(&format!("bestmove {mv}"));
+                return;
+            }
+        }
 
         let limits = self.limits(&go);
         let infinite = go.infinite || go.is_unlimited();
@@ -623,6 +809,12 @@ mod tests {
                 "option name Threads type spin default 1 min 1 max 256".to_string(),
                 "option name Move Overhead type spin default 30 min 0 max 5000".to_string(),
                 "option name Use NNUE type check default true".to_string(),
+                "option name OwnBook type check default true".to_string(),
+                "option name Book File type string default <empty>".to_string(),
+                "option name SyzygyPath type string default <empty>".to_string(),
+                "option name SyzygyProbeDepth type spin default 1 min 1 max 100".to_string(),
+                "option name Syzygy50MoveRule type check default true".to_string(),
+                "option name SyzygyProbeLimit type spin default 7 min 0 max 7".to_string(),
                 "uciok".to_string(),
             ]
         );
@@ -762,9 +954,11 @@ mod tests {
     fn go_with_a_clock_answers_in_time() {
         let start = Instant::now();
         let lines = run(&[
+            "setoption name OwnBook value false",
             "position startpos moves e2e4",
             "go wtime 1000 btime 2000 winc 0 binc 0",
         ]);
+        assert!(lines.iter().any(|line| line.starts_with("info depth")));
         let elapsed = start.elapsed();
         bestmove(&lines);
         // Noirs au trait : 2 s, soit environ 200 ms au plus pour ce coup.
@@ -955,6 +1149,162 @@ mod tests {
         engine.handle("go depth 4");
         engine.finish();
         assert!(output.lines().last().unwrap().starts_with("bestmove "));
+    }
+
+    #[test]
+    fn the_book_answers_game_moves_only() {
+        let book_moves = |moves: &str| -> Vec<String> {
+            let mut board = Board::startpos();
+            for text in moves.split_whitespace() {
+                board.make_move(board.parse_uci_move(text).unwrap());
+            }
+            let moves = Book::builtin().moves(&board);
+            moves.iter().map(|(mv, _)| mv.to_string()).collect()
+        };
+        // Coup de partie : le livre répond, sans chercher.
+        for (position, moves) in [("startpos", ""), ("startpos moves e2e4 c7c5", "e2e4 c7c5")] {
+            for go in ["go wtime 60000 btime 60000", "go movetime 1000"] {
+                let lines = run(&[&format!("position {position}"), go]);
+                let mv = bestmove(&lines);
+                assert!(book_moves(moves).contains(&mv), "{position} {go} : {mv}");
+                assert_eq!(lines[0], format!("info string book move {mv}"));
+                assert!(!lines.iter().any(|line| line.starts_with("info depth")));
+            }
+        }
+        // Analyse, ou livre désactivé : recherche.
+        for commands in [
+            ["position startpos", "go depth 3"],
+            [
+                "position startpos",
+                "go wtime 60000 btime 60000 searchmoves a2a3",
+            ],
+            ["setoption name OwnBook value false", "go movetime 50"],
+        ] {
+            let lines = run(&commands);
+            assert!(
+                lines.iter().any(|line| line.starts_with("info depth")),
+                "{commands:?}"
+            );
+        }
+        // Hors du livre : recherche.
+        let lines = run(&["position startpos moves a2a4 h7h5", "go movetime 50"]);
+        assert!(lines.iter().any(|line| line.starts_with("info depth")));
+    }
+
+    #[test]
+    fn setoption_book() {
+        let (mut engine, output) = engine();
+        engine.handle("setoption name OwnBook value FALSE");
+        assert!(!engine.own_book);
+        engine.handle("setoption name ownbook value true");
+        assert!(engine.own_book);
+        engine.handle("setoption name OwnBook value maybe");
+        engine.handle("setoption name Book File value no-such-book.bin");
+        let lines = output.lines();
+        assert_eq!(
+            lines[0],
+            "info string invalid value for OwnBook (true or false)"
+        );
+        assert!(
+            lines[1].starts_with("info string cannot read the book: "),
+            "{lines:?}"
+        );
+        assert!(engine.book.is_none());
+
+        // Un livre Polyglot remplace le livre intégré : ici, un livre qui ne
+        // connaît que 1.d4.
+        let path = std::env::temp_dir().join(format!("prime-test-book-{}.bin", std::process::id()));
+        let lines = crate::book::parse_lines("d4 : 1. d4").unwrap();
+        std::fs::write(&path, Book::from_lines(&lines).to_polyglot()).unwrap();
+        output.clear();
+        engine.handle(&format!(
+            "setoption name Book File value {}",
+            path.display()
+        ));
+        assert_eq!(
+            output.lines(),
+            [format!(
+                "info string Book File {}: 1 entries",
+                path.display()
+            )]
+        );
+        output.clear();
+        engine.handle("position startpos");
+        engine.handle("go wtime 1000 btime 1000");
+        engine.finish();
+        assert_eq!(bestmove(&output.lines()), "d2d4");
+        // Vide : retour au livre intégré.
+        engine.handle("setoption name Book File value <empty>");
+        assert!(engine.book.is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn setoption_syzygy() {
+        let (mut engine, output) = engine();
+        assert_eq!(engine.syzygy, SyzygySettings::default());
+        engine.handle("setoption name SyzygyProbeDepth value 4");
+        engine.handle("setoption name syzygy50moverule value FALSE");
+        engine.handle("setoption name SyzygyProbeLimit value 5");
+        let expected = SyzygySettings {
+            probe_depth: 4,
+            probe_limit: 5,
+            rule50: false,
+        };
+        assert_eq!(engine.syzygy, expected);
+        assert!(output.text().is_empty());
+        for bad in [
+            "SyzygyProbeDepth value 0",
+            "SyzygyProbeDepth value 101",
+            "Syzygy50MoveRule value yes",
+            "SyzygyProbeLimit value 8",
+            "SyzygyProbeLimit",
+        ] {
+            engine.handle(&format!("setoption name {bad}"));
+        }
+        assert_eq!(
+            output.lines(),
+            [
+                "info string invalid value for SyzygyProbeDepth (1 to 100)",
+                "info string invalid value for SyzygyProbeDepth (1 to 100)",
+                "info string invalid value for Syzygy50MoveRule (true or false)",
+                "info string invalid value for SyzygyProbeLimit (0 to 7)",
+                "info string invalid value for SyzygyProbeLimit (0 to 7)",
+            ]
+        );
+        assert_eq!(engine.syzygy, expected);
+
+        // Un dossier sans tables est signalé ; un chemin vide (ou `<empty>`)
+        // retire les tables sans rien dire.
+        output.clear();
+        engine.handle("setoption name SyzygyPath value no-such-folder");
+        assert_eq!(
+            output.lines(),
+            ["info string no tablebase files found in no-such-folder"]
+        );
+        engine.handle("setoption name SyzygyPath value <empty>");
+        engine.handle("setoption name SyzygyPath value");
+        assert_eq!(output.lines().len(), 1);
+        assert!(engine.tablebases.is_none());
+
+        // Avec les tables (variable d'environnement `SYZYGY_PATH`), une
+        // position de finale reçoit leur verdict.
+        let Ok(path) = std::env::var("SYZYGY_PATH") else {
+            return;
+        };
+        output.clear();
+        engine.handle(&format!("setoption name SyzygyPath value {path}"));
+        let found = output.lines();
+        assert!(found[0].starts_with("info string Found "), "{found:?}");
+        assert!(engine.tablebases.is_some());
+        output.clear();
+        engine.handle("position fen 8/8/8/4k3/8/8/8/R3K3 w - - 0 1");
+        engine.handle("go depth 6");
+        engine.finish();
+        let lines = output.lines();
+        let last_info = lines.iter().rev().find(|l| l.starts_with("info")).unwrap();
+        assert!(last_info.contains(" score cp 20000 "), "{last_info}");
+        assert!(last_info.contains(" tbhits "), "{last_info}");
     }
 
     #[test]

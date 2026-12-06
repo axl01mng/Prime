@@ -12,11 +12,14 @@
 //! | [`zobrist`]  | clés de hachage Zobrist                                    |
 //! | [`board`]    | plateau, FEN, `make_move`/`unmake_move`, échecs donnés, répétitions |
 //! | [`moves`]    | encodage compact des coups, liste de coups                 |
+//! | [`san`]      | notation algébrique (`Nf3`, `exd5`, `O-O`) : lecture et écriture |
 //! | [`movegen`]  | génération des coups légaux                                |
 //! | [`perft`]    | perft, « divide » et positions de référence                |
 //! | [`eval`]     | évaluation : matériel, tables de position, structure de pions et pions passés, mobilité, paire de fous et tours sur colonne ouverte, sécurité du roi, finales |
 //! | [`nnue`]     | réseau de neurones : évaluation incrémentale en entiers, données d'entraînement ([`nnue::data`]), génération par parties contre soi-même ([`nnue::datagen`]), entraînement ([`nnue::train`]) |
 //! | [`search`]   | approfondissement itératif, fenêtres d'aspiration, alpha-bêta à fenêtre nulle, coup nul, réduction des coups tardifs, élagages près de l'horizon, extension des échecs, quiescence ; table de transposition ([`search::tt`]), ordre des coups, killers et historiques ([`search::ordering`]), évaluation des échanges ([`search::see`]) |
+//! | [`syzygy`]   | tables de finales Syzygy : résultat exact et distance jusqu'à la prochaine prise ou au prochain coup de pion |
+//! | [`book`]     | livres d'ouvertures : livre intégré, format Polyglot ([`book::polyglot`]) |
 //! | [`timeman`]  | gestion du temps : budget de chaque coup                   |
 //! | [`uci`]      | protocole UCI, recherche dans un fil d'exécution à part    |
 //! | [`openings`] | positions d'ouverture équilibrées pour les tournois        |
@@ -25,6 +28,7 @@
 pub mod attacks;
 pub mod bitboard;
 pub mod board;
+pub mod book;
 pub mod eval;
 pub mod movegen;
 pub mod moves;
@@ -32,7 +36,9 @@ pub mod nnue;
 pub mod openings;
 pub mod perft;
 pub mod rng;
+pub mod san;
 pub mod search;
+pub mod syzygy;
 pub mod timeman;
 pub mod types;
 pub mod uci;
