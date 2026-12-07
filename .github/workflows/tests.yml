@@ -1,0 +1,88 @@
+# Intégration continue : à chaque envoi sur GitHub, Prime est compilé et
+# testé sous Linux, Windows et macOS. On vérifie aussi la mise en forme du
+# code, la plus ancienne version de Rust annoncée dans Cargo.toml et la
+# construction de la page pour le navigateur.
+name: Tests
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - name: Compilation
+        run: cargo build --release --locked
+      - name: Tests
+        run: cargo test --locked
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      # La signature du benchmark (nombre total de nœuds) doit être la même
+      # sur tous les systèmes : la recherche sur un seul fil est déterministe.
+      - name: Benchmark
+        run: |
+          ./target/release/prime bench search | tee bench.txt
+          nodes=$(awk '$1 == "total" { print $2 }' bench.txt)
+          echo "Signature du benchmark (${{ matrix.os }}) : **$nodes** nœuds" >> "$GITHUB_STEP_SUMMARY"
+
+  format:
+    name: Mise en forme
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup default stable
+      - run: cargo fmt --check
+
+  msrv:
+    name: Rust minimal (rust-version)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Version annoncée dans Cargo.toml
+        run: |
+          msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          echo "MSRV=$msrv" >> "$GITHUB_ENV"
+          rustup toolchain install "$msrv" --profile minimal
+      - run: cargo +"$MSRV" check --all-targets --locked
+
+  web:
+    name: Page pour le navigateur
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust stable et cible WebAssembly
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+          rustup default stable
+      - run: bash web/build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: prime-page
+          path: target/web/prime.html
+          retention-days: 14

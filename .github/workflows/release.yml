@@ -1,0 +1,131 @@
+# Fichiers d'une version. Quand on envoie un tag vX.Y.Z, GitHub compile Prime
+# pour Windows, Linux et macOS, construit la page pour le navigateur et crée
+# un brouillon de release avec ces fichiers et leurs empreintes SHA-256 : il
+# ne reste qu'à écrire le texte et à publier.
+#
+# Lancé à la main (onglet Actions), il construit les mêmes fichiers sans
+# créer de release : on les trouve dans les artefacts de l'exécution.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+    # TEMPORAIRE (mise au point de la v1.3) : à retirer avant la validation.
+    branches: [v1.3]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Prime (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x86_64, ext: .exe }
+          # Sous Linux, un exécutable statique (musl) : il tourne sur toutes
+          # les distributions, quelle que soit leur version de la glibc.
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: linux-aarch64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, name: macos-aarch64 }
+          # Compilé sur un Mac à puce Apple pour les Mac à processeur Intel :
+          # il ne peut pas être lancé sur la machine qui le construit.
+          - { os: macos-latest, target: x86_64-apple-darwin, name: macos-x86_64, cross: true }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::le tag $GITHUB_REF_NAME ne correspond pas à la version $version de Cargo.toml"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+      - name: Compilation
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Fichier de la release
+        run: |
+          mkdir dist
+          file=dist/prime-$VERSION-${{ matrix.name }}${{ matrix.ext }}
+          cp target/${{ matrix.target }}/release/prime${{ matrix.ext }} "$file"
+          echo "FILE=$file" >> "$GITHUB_ENV"
+      - name: Essai de l'exécutable
+        if: ${{ !matrix.cross }}
+        run: |
+          printf 'uci\nisready\ngo depth 12\n' | "$FILE" | tee uci.txt
+          grep -q "^id name Prime $VERSION" uci.txt
+          grep -q "^bestmove " uci.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: prime-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  web:
+    name: Page pour le navigateur
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust stable et cible WebAssembly
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+          rustup default stable
+      - run: bash web/build.sh
+      - name: Fichier de la release
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          mkdir dist
+          cp target/web/prime.html "dist/prime-$version.html"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: prime-page
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Brouillon de release
+    if: ${{ github.ref_type == 'tag' }}
+    needs: [build, web]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Empreintes SHA-256
+        working-directory: dist
+        run: |
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Brouillon
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          {
+            echo "Texte de la release à écrire."
+            echo
+            echo "SHA-256 :"
+            echo
+            echo '```text'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag \
+            --title "Prime $GITHUB_REF_NAME" --notes-file notes.md

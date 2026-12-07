@@ -1,0 +1,60 @@
+# La page pour jouer contre Prime, en ligne sur GitHub Pages
+# (https://axl01mng.github.io/Prime/). Elle est reconstruite à chaque envoi
+# sur main, qui n'avance qu'aux nouvelles versions : la page en ligne est
+# donc toujours celle de la dernière version.
+#
+# Lancé à la main depuis une autre branche, il construit la page sans la
+# publier (artefact github-pages de l'exécution).
+name: Page
+
+on:
+  push:
+    # TEMPORAIRE (mise au point de la v1.3) : v1.3 à retirer avant la validation.
+    branches: [main, v1.3]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Une seule publication à la fois, et jamais interrompue en cours de route.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Construction
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust stable et cible WebAssembly
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+          rustup default stable
+      - run: bash web/build.sh
+      - name: Site
+        run: |
+          mkdir site
+          cp target/web/prime.html site/index.html
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  deploy:
+    name: Publication
+    if: ${{ github.ref == 'refs/heads/main' }}
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
