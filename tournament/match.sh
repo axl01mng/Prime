@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# Match entre deux versions de Prime, arbitré par cutechess-cli.
+# Match entre deux versions de Prime, arbitré par fastchess (ou, à défaut,
+# par cutechess-cli, l'arbitre des versions 0.7 à 1.2).
 #
 # Un moteur est une révision git (compilée une fois, puis gardée dans
 # target/tournament/), l'arbre de travail (« . ») ou un exécutable. Les
@@ -16,8 +17,8 @@ usage() {
     cat <<'EOF'
 Usage: tournament/match.sh [options] <engine1> <engine2>
 
-Play a match between two versions of Prime with cutechess-cli, and report the
-Elo difference of engine1 over engine2.
+Play a match between two versions of Prime with fastchess (or cutechess-cli),
+and report the Elo difference of engine1 over engine2.
 
 An engine is a git revision (v0.6.0, main, HEAD~1, a commit hash), "." for
 the working tree, or the path of an executable. Git revisions are built once
@@ -48,10 +49,12 @@ Options:
   -h, --help            show this help
 
 Environment:
-  CUTECHESS             cutechess-cli executable (default: cutechess-cli from
-                        the PATH)
+  FASTCHESS             fastchess executable (default: fastchess from the PATH)
+  CUTECHESS             cutechess-cli executable, used when fastchess is
+                        neither given nor on the PATH (default: cutechess-cli
+                        from the PATH)
 
-The games and the cutechess-cli output are saved in tournament/results/.
+The games and the referee's output are saved in tournament/results/.
 EOF
 }
 
@@ -164,10 +167,19 @@ fi
 # Les ouvertures sont jouées par paires.
 games=$(((games + 1) / 2 * 2))
 
-cutechess=${CUTECHESS:-cutechess-cli}
-command -v "$cutechess" >/dev/null 2>&1 ||
-    die "cutechess-cli not found: put it on the PATH or set CUTECHESS to its path" \
-        "(downloads: https://github.com/cutechess/cutechess/releases)"
+# L'arbitre : fastchess s'il est donné ou trouvé, sinon cutechess-cli. Les deux
+# prennent presque les mêmes options (fastchess reprend celles de
+# cutechess-cli) ; les différences sont traitées plus bas.
+if [[ -n ${FASTCHESS:-} ]] || { [[ -z ${CUTECHESS:-} ]] && command -v fastchess >/dev/null 2>&1; }; then
+    referee=fastchess
+    referee_bin=${FASTCHESS:-fastchess}
+else
+    referee=cutechess-cli
+    referee_bin=${CUTECHESS:-cutechess-cli}
+fi
+command -v "$referee_bin" >/dev/null 2>&1 ||
+    die "no referee found: put fastchess on the PATH or set FASTCHESS to its path" \
+        "(downloads: https://github.com/Disservin/fastchess/releases)"
 
 # Prépare le moteur $1 : renseigne engine_bin (son exécutable) et engine_name.
 resolve_engine() {
@@ -215,7 +227,7 @@ name2=$engine_name
 ((threads2 == 1)) || name2=$name2-t$threads2
 [[ -z $custom_name1 ]] || name1=$custom_name1
 [[ -z $custom_name2 ]] || name2=$custom_name2
-# cutechess-cli identifie les joueurs par leur nom.
+# L'arbitre identifie les joueurs par leur nom.
 [[ $name1 != "$name2" ]] || name2=$name2-2
 
 mkdir -p "$script_dir/results"
@@ -231,7 +243,7 @@ engine2=(-engine "cmd=$bin2" "name=$name2")
 ((threads2 == 1)) || engine2+=("option.Threads=$threads2")
 # Le livre d'ouvertures (v1.2) est coupé : les parties partent des positions
 # du fichier EPD, et la mesure porte sur la recherche. Il n'est coupé que
-# chez les moteurs qui ont l'option : cutechess-cli se plaindrait des autres.
+# chez les moteurs qui ont l'option : l'arbitre se plaindrait des autres.
 has_option() { [[ $(printf 'uci\nquit\n' | "$1" 2>/dev/null) == *"option name $2 "* ]]; }
 ! has_option "$bin1" OwnBook || engine1+=("option.OwnBook=false")
 ! has_option "$bin2" OwnBook || engine2+=("option.OwnBook=false")
@@ -257,15 +269,25 @@ args=(
     -ratinginterval 50
     # Un moteur qui plante perd la partie, puis il est relancé.
     -recover
-    # Seules les parties terminées sont enregistrées : celles qu'interrompt la
-    # fin du match (décision du SPRT, Ctrl+C) n'ont pas de résultat.
-    -pgnout "$pgn" fi
 )
+# Seules les parties terminées sont enregistrées : celles qu'interrompt la
+# fin du match (décision du SPRT, Ctrl+C) n'ont pas de résultat.
+if [[ $referee == fastchess ]]; then
+    # Le compte rendu au format de cutechess-cli : le même que celui des
+    # matchs des versions précédentes.
+    args+=(-pgnout "file=$pgn" -output format=cutechess)
+else
+    args+=(-pgnout "$pgn" fi)
+fi
+# Les bornes du SPRT sont en Elo ordinaire (logistique) : c'est le modèle de
+# cutechess-cli, et fastchess compte par défaut en Elo « normalisé ».
 if [[ -n $sprt ]]; then
     args+=(-sprt "elo0=${sprt%,*}" "elo1=${sprt#*,}" alpha=0.05 beta=0.05)
+    [[ $referee != fastchess ]] || args+=(model=logistic)
 fi
 
 cat <<EOF
+Referee:      $referee
 Match:        $name1 vs $name2
 Games:        $games at $tc, $concurrency at a time, hash $hash MB$threads_note${sprt:+, SPRT [$sprt]}
 Openings:     $book ($(grep -c . "$book") positions)
@@ -275,14 +297,16 @@ EOF
 ((${#options2[@]} == 0)) || echo "UCI options:  $name2: ${options2[*]}"
 
 status=0
-"$cutechess" "${args[@]}" 2>&1 | tee "$log" || status=$?
+"$referee_bin" "${args[@]}" 2>&1 | tee "$log" || status=$?
 
 # Pertes au temps, coups illégaux, plantages : un défaut d'un moteur (ou une
-# machine trop chargée), pas une différence de force.
+# machine trop chargée), pas une différence de force. (fastchess marque aussi
+# les parties finies sur l'échiquier : « normal ».)
 if [[ -f $pgn ]]; then
     echo
     echo "Games saved: $(grep -c '^\[Result ' "$pgn" || true), in $pgn"
-    terminations=$(grep -o '^\[Termination "[^"]*"' "$pgn" | cut -d'"' -f2 | sort | uniq -c || true)
+    terminations=$(grep -o '^\[Termination "[^"]*"' "$pgn" | cut -d'"' -f2 | grep -v '^normal$' |
+        sort | uniq -c || true)
     if [[ -n $terminations ]]; then
         echo "Games not ended on the board:"
         echo "$terminations"

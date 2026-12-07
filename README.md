@@ -1,8 +1,30 @@
 # Prime
 
+[![Tests](https://github.com/axl01mng/Prime/actions/workflows/tests.yml/badge.svg)](https://github.com/axl01mng/Prime/actions/workflows/tests.yml)
+
 **Prime** est un moteur d'échecs écrit en Rust, à partir de zéro et sans
-aucune dépendance externe. Il parle le protocole UCI et se construit version
-par version. La v0.1 a posé les fondations : un plateau en bitboards, une
+aucune dépendance externe. Il parle le protocole UCI, se branche sur toutes
+les interfaces graphiques d'échecs, et joue aussi dans le navigateur.
+
+**[Jouer contre Prime en ligne](https://axl01mng.github.io/Prime/)** ·
+[Télécharger](https://github.com/axl01mng/Prime/releases/latest) ·
+[Compiler](#compiler) · [Utilisation](#utilisation)
+
+![La page de Prime dans le navigateur : une partie en cours, Prime réfléchit](web/capture.png)
+
+| | |
+|---|---|
+| **Force** | environ 2915 Elo sur l'échelle de Stockfish 19 bridé (`UCI_Elo`) : 52,2 % des points contre Stockfish réglé à 2900, sur 200 parties à 10 s plus 0,1 s par coup |
+| **Évaluation** | un réseau de neurones (NNUE) appris sur 20 millions de positions tirées de ses propres parties, par un entraîneur écrit en Rust lui aussi |
+| **Recherche** | alpha-bêta avec table de transposition, élagages et réductions, sur un ou plusieurs fils ; 2,3 millions de nœuds par seconde sur un fil, la profondeur 20 en 1,5 s depuis la position initiale |
+| **Théorie** | tables de finales Syzygy, livre intégré de 40 variantes vérifiées par ses propres recherches, livres Polyglot |
+| **Pour jouer** | 21 niveaux de force, de 410 à 2750 Elo environ, et une page autonome pour jouer dans le navigateur (WebAssembly) |
+| **Code** | 18 700 lignes de Rust sans dépendance, 260 tests, compilé et testé sous Linux, Windows et macOS à chaque envoi |
+
+## Version par version
+
+Prime se construit version par version. La v0.1 a posé les fondations : un
+plateau en bitboards, une
 génération exacte des coups légaux et les outils perft qui le prouvent. La
 v0.2 lui apprend à jouer : Prime évalue une position et cherche le meilleur
 coup avec un négamax à élagage alpha-bêta. Depuis la v0.3, il parle le
@@ -53,7 +75,11 @@ variantes à la fois, joue à 21 niveaux de force, de 400 Elo
 environ à sa pleine force, et une page web la fait jouer dans le navigateur,
 sans rien installer. Contre Stockfish réglé à 2900 Elo, elle marque 52,2 %
 des points sur 200 parties : environ 150 Elo de plus que la v1.1 sur cette
-échelle.
+échelle. La v1.3 ne touche pas au moteur : elle l'ouvre au public. GitHub
+compile et teste Prime sous Linux, Windows et macOS à chaque envoi, construit
+les exécutables des trois systèmes à chaque version, et met en ligne la page
+pour jouer contre lui ; les matchs entre versions sont désormais arbitrés par
+fastchess.
 
 ## Fonctionnalités
 
@@ -352,24 +378,62 @@ des points sur 200 parties : environ 150 Elo de plus que la v1.1 sur cette
   copie de la partie ; à la souris, au doigt ou au clavier (voir
   [Jouer dans le navigateur](#jouer-dans-le-navigateur)).
 
+### Vitrine GitHub (v1.3)
+
+- **Tests automatiques** : à chaque envoi sur GitHub, Prime est compilé et
+  testé sous Linux, Windows et macOS (GitHub Actions) ; la mise en forme du
+  code, les avertissements de Clippy, la plus ancienne version de Rust
+  annoncée (1.70) et la construction de la page sont vérifiés aussi. Le
+  benchmark de recherche y tourne sur les trois systèmes, et sa signature
+  (6 301 453 nœuds) est la même partout : sur un fil, la recherche est
+  déterministe (voir [Intégration continue](#intégration-continue)).
+- **Exécutables pour trois systèmes** : quand une version est marquée d'un
+  tag, GitHub compile Prime pour Windows, Linux (x86-64 et ARM64) et macOS
+  (puce Apple et Intel), construit la page pour le navigateur, et prépare la
+  release avec ces fichiers et leurs empreintes SHA-256.
+- **Jouer en ligne** : la page est publiée sur GitHub Pages, à l'adresse
+  <https://axl01mng.github.io/Prime/>, à chaque nouvelle version.
+- **Arbitre fastchess** : `tournament/match.sh` fait arbitrer les matchs par
+  [fastchess](https://github.com/Disservin/fastchess), plus récent que
+  cutechess-cli et conçu pour les cadences rapides ; cutechess-cli reste
+  possible (voir [Tournois](#tournois)).
+
 ## Télécharger
 
 Chaque version publiée a sa page sur GitHub
-([Releases](https://github.com/axl01mng/Prime/releases)). Depuis la v1.0, un
-exécutable pour Windows 64 bits y est joint, prêt à l'emploi : rien à
-installer, il ne dépend que des bibliothèques du système. Il suffit de le
-déclarer dans une interface graphique (voir [Utilisation](#utilisation)).
-Sous Linux ou macOS, ou pour essayer le code le plus récent, il faut le
-compiler.
+([Releases](https://github.com/axl01mng/Prime/releases)), avec un exécutable
+prêt à l'emploi pour chaque système : rien à installer, il ne dépend que des
+bibliothèques du système. Il suffit de le déclarer dans une interface
+graphique (voir [Utilisation](#utilisation)).
 
-Depuis la v1.2, la page `prime-X.Y.Z.html` y est jointe aussi : ouverte dans
-un navigateur récent, elle fait jouer Prime contre soi, sur tout système (voir
+| fichier | système |
+|---------|---------|
+| `prime-X.Y.Z-windows-x86_64.exe` | Windows 64 bits |
+| `prime-X.Y.Z-linux-x86_64` | Linux sur PC (x86-64), toutes distributions (exécutable statique) |
+| `prime-X.Y.Z-linux-aarch64` | Linux sur ARM 64 bits (Raspberry Pi 4 et 5, serveurs ARM) |
+| `prime-X.Y.Z-macos-aarch64` | Mac à puce Apple (M1 et suivants) |
+| `prime-X.Y.Z-macos-x86_64` | Mac à processeur Intel |
+| `prime-X.Y.Z.html` | la page pour jouer dans le navigateur, sur tout système |
+| `SHA256SUMS.txt` | les empreintes SHA-256 des fichiers |
+
+Les exécutables pour Linux et macOS sont joints depuis la v1.3 (la v1.0 à la
+v1.2 n'avaient que celui de Windows). Sous Linux et macOS, il faut d'abord
+rendre le fichier exécutable : `chmod +x prime-X.Y.Z-…`. macOS bloque au
+premier lancement les programmes téléchargés qui ne viennent pas d'un
+développeur enregistré auprès d'Apple ; pour l'autoriser :
+`xattr -d com.apple.quarantine prime-X.Y.Z-macos-…`, ou *Réglages système →
+Confidentialité et sécurité → Ouvrir quand même*.
+
+Pour jouer sans rien télécharger, la page est en ligne :
+<https://axl01mng.github.io/Prime/> (voir
 [Jouer dans le navigateur](#jouer-dans-le-navigateur)).
 
 ## Compiler
 
 Prérequis : Rust stable, installé avec [rustup](https://rustup.rs). Prime est
-testé avec Rust 1.100 ; la version minimale déclarée dans `Cargo.toml` est 1.70.
+testé avec la dernière version stable de Rust (1.100 lors de la v1.3), sous
+Linux, Windows et macOS ; la version minimale déclarée dans `Cargo.toml`,
+1.70, est vérifiée elle aussi (voir [Intégration continue](#intégration-continue)).
 Sous Windows sans Visual Studio Build Tools, la chaîne GNU suffit :
 `rustup default stable-x86_64-pc-windows-gnu`.
 
@@ -409,12 +473,15 @@ l'interface (voir le tableau ci-dessous).
 
 ### Jouer dans le navigateur
 
-La page `prime.html` (jointe aux versions publiées, ou construite par
-`web/build.sh`, voir [Compiler](#compiler)) fait jouer Prime contre soi dans
-un navigateur récent (Chrome, Edge, Firefox, Safari), sur ordinateur comme
-sur téléphone. C'est un seul fichier, qui s'ouvre directement : pas de
-serveur, pas d'installation, et rien n'est envoyé nulle part. Le moteur y
-est le même que dans l'exécutable, compilé en WebAssembly.
+La page de Prime le fait jouer contre soi dans un navigateur récent (Chrome,
+Edge, Firefox, Safari), sur ordinateur comme sur téléphone. Elle est en ligne
+à l'adresse <https://axl01mng.github.io/Prime/>, jointe aux versions publiées
+(`prime-X.Y.Z.html`), et se construit avec `web/build.sh` (voir
+[Compiler](#compiler)). C'est un seul fichier, qui s'ouvre aussi directement
+depuis le disque : pas de serveur, pas d'installation. Le moteur y est le
+même que dans l'exécutable, compilé en WebAssembly ; il calcule sur la
+machine du joueur, et rien n'est envoyé nulle part, même depuis la page en
+ligne.
 
 - **Jouer** : un coup se joue en cliquant sur la pièce puis sur sa case
   d'arrivée (les coups possibles sont marqués), en la faisant glisser, ou au
@@ -1355,18 +1422,27 @@ dame, sans voir la reprise.
 ### Tournois
 
 `tournament/match.sh` fait jouer deux versions de Prime l'une contre l'autre
-et en tire l'écart d'Elo. L'arbitre est
-[cutechess-cli](https://github.com/cutechess/cutechess), à installer à part :
+et en tire l'écart d'Elo. Depuis la v1.3, l'arbitre est
+[fastchess](https://github.com/Disservin/fastchess), à installer à part :
 des versions compilées pour Windows, macOS et Linux sont publiées sur sa page
-[Releases](https://github.com/cutechess/cutechess/releases) (Prime est testé
-avec la 1.5.1). Le script le cherche dans le `PATH`, ou à l'endroit
-qu'indique la variable `CUTECHESS`. Il fonctionne sous Linux, sous macOS et,
+[Releases](https://github.com/Disservin/fastchess/releases) (Prime est testé
+avec la 1.8.3). Le script le cherche dans le `PATH`, ou à l'endroit
+qu'indique la variable `FASTCHESS`. Il fonctionne sous Linux, sous macOS et,
 sous Windows, dans Git Bash (installé avec Git) :
 
 ```sh
-export CUTECHESS=/c/outils/cutechess/cutechess-cli.exe   # s'il n'est pas dans le PATH
+export FASTCHESS=/c/outils/fastchess/fastchess.exe   # s'il n'est pas dans le PATH
 tournament/match.sh v0.6.0 v0.5.0
 ```
+
+Sans fastchess, le script se rabat sur
+[cutechess-cli](https://github.com/cutechess/cutechess), l'arbitre des
+versions 0.7 à 1.2 (testé avec la 1.5.1), cherché dans le `PATH` ou indiqué
+par la variable `CUTECHESS`. Les deux prennent les mêmes réglages, et
+fastchess écrit son compte rendu au format de cutechess-cli : les sorties de
+cette section, enregistrées avec l'un ou l'autre, se lisent de la même façon.
+Les bornes du SPRT sont dans les deux cas en Elo ordinaire (modèle
+logistique).
 
 Une version est une révision git (tag, branche, commit), `.` pour l'arbre de
 travail, ou le chemin d'un exécutable. Par défaut, le match compte 1000
@@ -1390,10 +1466,10 @@ une partie occupe autant de processeurs que le plus gourmand des deux, et le
 nombre de parties simultanées est divisé d'autant (7 / 4, soit une partie à la
 fois, sur 8 processeurs).
 
-Le script affiche la sortie de cutechess-cli : une ligne au début et à la fin
+Le script affiche la sortie de l'arbitre : une ligne au début et à la fin
 de chaque partie, le score après chacune et, toutes les 50 parties, l'écart
 d'Elo. Début et fin du match de la v0.6 contre la v0.5 (sur 8 processeurs,
-donc 7 parties à la fois) :
+donc 7 parties à la fois ; arbitré par cutechess-cli, en v0.7) :
 
 ```text
 Match:        v0.6.0 vs v0.5.0
@@ -2225,6 +2301,33 @@ assertions de debug actives. Ils prennent quelques secondes et couvrent :
   toujours les mêmes pour une graine donnée, et refuse les arguments
   invalides.
 
+### Intégration continue
+
+À chaque envoi sur GitHub, le workflow
+[Tests](https://github.com/axl01mng/Prime/actions/workflows/tests.yml)
+(`.github/workflows/tests.yml`) vérifie Prime sur les machines de GitHub
+Actions :
+
+- sous **Linux, Windows et macOS** : compilation, `cargo test`, Clippy sans
+  aucun avertissement, et le benchmark de recherche, dont la signature
+  s'affiche dans le résumé de l'exécution ; elle doit être la même sur les
+  trois systèmes ;
+- la mise en forme du code (`cargo fmt --check`) ;
+- la compilation avec la plus ancienne version de Rust annoncée dans
+  `Cargo.toml` (`rust-version`, 1.70) ;
+- la construction de la page pour le navigateur.
+
+Les tests des tables de finales y vérifient seulement la numérotation : les
+tables (près d'un gigaoctet pour 5 pièces) ne sont pas téléchargées.
+
+Deux autres workflows publient :
+[Release](https://github.com/axl01mng/Prime/actions/workflows/release.yml)
+construit, quand on envoie un tag `vX.Y.Z`, les exécutables des cinq
+systèmes et la page, puis prépare un brouillon de release avec ces fichiers
+et leurs empreintes ; [Page](https://github.com/axl01mng/Prime/actions/workflows/page.yml)
+met la page en ligne sur GitHub Pages à chaque envoi sur `main`, qui n'avance
+qu'aux nouvelles versions.
+
 ## Résultats perft : attendu et obtenu
 
 Valeurs de référence :
@@ -2305,6 +2408,10 @@ valeurs attendues.
 ## Architecture
 
 ```text
+.github/workflows/
+├── tests.yml         intégration continue : compilation et tests sous Linux, Windows et macOS
+├── release.yml       exécutables des cinq systèmes et page, brouillon de release à chaque tag
+└── page.yml          publication de la page sur GitHub Pages
 src/
 ├── lib.rs            déclaration des modules, nom, version et auteur du moteur
 ├── main.rs           exécutable : mode UCI, search, eval, perft, perft-suite, bench, openings, datagen, train, syzygy, book
@@ -2362,15 +2469,16 @@ nets/
 └── prime.nnue        réseau intégré à l'exécutable à la compilation
 web/
 ├── prime.html        la page pour jouer contre Prime : échiquier, réglages, partie en cours
+├── capture.png       capture de la page, en tête de ce README
 └── build.sh          compile Prime pour WebAssembly et l'insère dans la page (target/web/prime.html)
 tests/
 ├── perft.rs          tests perft (positions CPW et positions pièges)
 ├── uci.rs            tests UCI de bout en bout, sur le programme compilé
 └── openings.rs       tests de la commande prime openings, sur le programme compilé
 tournament/
-├── match.sh          match entre deux versions de Prime (ou un autre moteur UCI), arbitré par cutechess-cli
+├── match.sh          match entre deux versions de Prime (ou un autre moteur UCI), arbitré par fastchess (ou cutechess-cli)
 ├── openings.epd      livre de 5000 ouvertures équilibrées
-└── results/          parties (PGN) et sorties de cutechess-cli, ignorées par git
+└── results/          parties (PGN) et sorties de l'arbitre, ignorées par git
 data/                 données d'entraînement, ignorées par git (plusieurs centaines de Mo)
 ```
 
@@ -2624,7 +2732,7 @@ Quelques choix techniques :
 - **Parties par paires.** Chaque ouverture est jouée deux fois, couleurs
   inversées : une ouverture déséquilibrée profite aux deux moteurs à tour de
   rôle, et l'écart mesuré tient au jeu, pas au tirage des ouvertures.
-- **Adjudications prudentes.** cutechess-cli déclare nulle une partie où les
+- **Adjudications prudentes.** L'arbitre déclare nulle une partie où les
   deux moteurs voient moins de 0,10 pion d'écart pendant 8 coups après le
   40ᵉ (prises et coups de pion remettent le compte à zéro), et perdue celle où
   les deux voient le même camp mener de plus de 6 pions pendant 3 coups. Les
@@ -2785,8 +2893,8 @@ Quelques choix techniques :
 | v0.9 | réseau NNUE fait maison : parties de Prime contre lui-même, entraînement en Rust, réseau intégré à l'exécutable |
 | v1.0 | finitions : réseau de deuxième génération, force mesurée contre Stockfish, documentation relue, version publiable |
 | v1.1 | recherche affinée : élagages près de l'horizon, évaluation des échanges (SEE), fenêtres d'aspiration, extension des échecs, historique des suites de coups |
-| **v1.2** | réseau de troisième génération, élagages essayés un par un, tables de finales Syzygy, livre d'ouvertures intégré et livres Polyglot, recherche à plusieurs variantes, niveaux de force, page pour jouer dans le navigateur (**cette version**) |
-| v1.3 | vitrine GitHub : intégration continue, exécutables pour Windows, Linux et macOS, candidature au classement CCRL |
+| v1.2 | réseau de troisième génération, élagages essayés un par un, tables de finales Syzygy, livre d'ouvertures intégré et livres Polyglot, recherche à plusieurs variantes, niveaux de force, page pour jouer dans le navigateur |
+| **v1.3** | vitrine GitHub : intégration continue sous Linux, Windows et macOS, exécutables des trois systèmes construits par GitHub, page en ligne sur GitHub Pages, arbitre fastchess (**cette version**) |
 
 ## Licence
 

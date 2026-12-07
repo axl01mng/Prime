@@ -46,7 +46,7 @@ jobs:
         run: |
           ./target/release/prime bench search | tee bench.txt
           nodes=$(awk '$1 == "total" { print $2 }' bench.txt)
-          echo "Signature du benchmark (${{ matrix.os }}) : **$nodes** nœuds" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Benchmark (${{ matrix.os }})::signature $nodes nœuds"
 
   format:
     name: Mise en forme
