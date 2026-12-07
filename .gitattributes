@@ -6,3 +6,6 @@
 # Les réseaux de neurones sont binaires : jamais de conversion des fins de
 # ligne, qui les corromprait.
 *.nnue binary
+
+# Images : binaires.
+*.png binary

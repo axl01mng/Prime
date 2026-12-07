@@ -10,8 +10,6 @@ name: Release
 on:
   push:
     tags: ["v*"]
-    # TEMPORAIRE (mise au point de la v1.3) : à retirer avant la validation.
-    branches: [v1.3]
   workflow_dispatch:
 
 permissions:

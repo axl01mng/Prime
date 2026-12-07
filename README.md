@@ -518,7 +518,7 @@ uci
 isready
 position startpos moves e2e4 e7e5
 go depth 5
-id name Prime 1.2.0
+id name Prime 1.3.0
 id author Axel Besombes
 option name Hash type spin default 16 min 1 max 4096
 option name Clear Hash type button
@@ -537,11 +537,11 @@ option name Syzygy50MoveRule type check default true
 option name SyzygyProbeLimit type spin default 7 min 0 max 7
 uciok
 readyok
-info depth 1 seldepth 3 score cp 48 nodes 35 nps 464190 hashfull 0 time 0 pv g1f3
-info depth 2 seldepth 4 score cp 43 nodes 129 nps 761961 hashfull 0 time 0 pv g1f3 g8f6 f3e5 f6e4
-info depth 3 seldepth 5 score cp 43 nodes 264 nps 773060 hashfull 0 time 0 pv g1f3 g8f6 f3e5 f6e4
-info depth 4 seldepth 6 score cp 37 nodes 693 nps 1276008 hashfull 1 time 0 pv f1c4 f8c5 g1f3 b8c6
-info depth 5 seldepth 12 score cp 50 nodes 1910 nps 1778232 hashfull 1 time 1 pv g1f3 b8c6 f1c4 f8c5 a2a3
+info depth 1 seldepth 3 score cp 48 nodes 35 nps 200918 hashfull 0 time 0 pv g1f3
+info depth 2 seldepth 4 score cp 43 nodes 129 nps 398517 hashfull 0 time 0 pv g1f3 g8f6 f3e5 f6e4
+info depth 3 seldepth 5 score cp 43 nodes 264 nps 367278 hashfull 0 time 0 pv g1f3 g8f6 f3e5 f6e4
+info depth 4 seldepth 6 score cp 37 nodes 693 nps 695922 hashfull 1 time 0 pv f1c4 f8c5 g1f3 b8c6
+info depth 5 seldepth 12 score cp 50 nodes 1910 nps 1137310 hashfull 1 time 1 pv g1f3 b8c6 f1c4 f8c5 a2a3
 bestmove g1f3
 ```
 
@@ -1443,6 +1443,43 @@ fastchess écrit son compte rendu au format de cutechess-cli : les sorties de
 cette section, enregistrées avec l'un ou l'autre, se lisent de la même façon.
 Les bornes du SPRT sont dans les deux cas en Elo ordinaire (modèle
 logistique).
+
+Premier match arbitré par fastchess (v1.3) : le SPRT de la v1.2 contre la
+v1.1, sur 8 processeurs (début et fin de la sortie) :
+
+```text
+$ tournament/match.sh --sprt 0,10 --concurrency 7 v1.2.0 v1.1.0
+Referee:      fastchess
+Match:        v1.2.0 vs v1.1.0
+Games:        1000 at 10+0.1, 7 at a time, hash 16 MB, SPRT [0,10]
+Openings:     C:/Users/Utilisateur/Documents/[ Prime ]/tournament/openings.epd (5000 positions)
+Results:      C:/Users/Utilisateur/Documents/[ Prime ]/tournament/results/20261207-135427_v1.2.0_vs_v1.1.0.pgn
+Indexing opening suite...
+Started game 5 of 1000 (v1.2.0 vs v1.1.0)
+…
+Finished game 175 (v1.2.0 vs v1.1.0): 1-0 {White wins by adjudication}
+Score of v1.2.0 vs v1.1.0: 103 - 24 - 44  [0.731] 171
+Score of v1.2.0 vs v1.1.0: 103 - 24 - 44  [0.731] 171
+Elo difference: 173.66 +/- 48.68, LOS: 100.00 %, DrawRatio: 25.73 %
+SPRT: llr 2.98 (101.1%), lbound -2.94, ubound 2.94 - H1 was accepted
+Tournament finished
+Finished match
+Total Time: 00:09:18 (hours:minutes:seconds)
+
+
+Games saved: 171, in C:/Users/Utilisateur/Documents/[ Prime ]/tournament/results/20261207-135427_v1.2.0_vs_v1.1.0.pgn
+Games not ended on the board:
+    137 adjudication
+```
+
+H1 est acceptée après 171 parties, +174 ± 49 Elo, en 9 min 18 s, sans
+aucune perte au temps. Arbitré par cutechess-cli, le même test (même
+recherche : même signature de benchmark) avait accepté H1 après 151 parties,
++174 ± 52 : les deux arbitres concordent. Avec fastchess, le LLR tient compte
+des paires de parties jouées sur la même ouverture (statistique
+« pentanomiale »), ce qui le rend un peu plus juste. fastchess enregistre
+aussi l'état du match à côté des parties (`….json`), de quoi le reprendre
+après une interruption avec `-config file=…`.
 
 Une version est une révision git (tag, branche, commit), `.` pour l'arbre de
 travail, ou le chemin d'un exécutable. Par défaut, le match compte 1000

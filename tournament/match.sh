@@ -276,6 +276,9 @@ if [[ $referee == fastchess ]]; then
     # Le compte rendu au format de cutechess-cli : le même que celui des
     # matchs des versions précédentes.
     args+=(-pgnout "file=$pgn" -output format=cutechess)
+    # fastchess enregistre l'état du match (de quoi le reprendre avec
+    # -config file=…) : à côté des parties plutôt que dans le dossier courant.
+    args+=(-config "outname=$base.json")
 else
     args+=(-pgnout "$pgn" fi)
 fi

@@ -9,8 +9,7 @@ name: Page
 
 on:
   push:
-    # TEMPORAIRE (mise au point de la v1.3) : v1.3 à retirer avant la validation.
-    branches: [main, v1.3]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
