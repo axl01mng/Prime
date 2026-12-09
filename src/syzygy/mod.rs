@@ -10,9 +10,11 @@
 //! Le format n'est décrit que par le code de son auteur. Ce module le lit
 //! d'après la lecture qu'en fait Stockfish (`tbprobe.cpp`, sous licence GPL
 //! version 3 ou ultérieure, comme Prime), réécrite pour le plateau de Prime et
-//! sans code `unsafe` : chaque fichier est lu à sa première consultation,
-//! entièrement s'il est petit (toutes les tables à 5 pièces), seulement son
-//! en-tête sinon.
+//! sans code `unsafe`. Les en-têtes de tous les fichiers sont décodés dès que
+//! les tables sont indiquées (option `SyzygyPath`) : une recherche n'ouvre
+//! jamais de fichier. Le reste se lit à la demande, par pages, à travers un
+//! cache de taille fixe (voir [`cache`]) : la mémoire occupée ne dépend pas
+//! du nombre ni de la taille des tables.
 //!
 //! - Résultat (fichiers `.rtbw`) : gain, nulle ou perte, avec deux nuances
 //!   pour la règle des 50 coups (gain annulé, perte sauvée). Les tables ne
@@ -24,6 +26,7 @@
 //!   À la racine, Prime ne garde que les coups qui conservent le meilleur
 //!   résultat.
 
+mod cache;
 mod maps;
 mod table;
 
@@ -32,12 +35,12 @@ use std::ffi::OsStr;
 use std::fs;
 use std::ops::Neg;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 
 use crate::bitboard::squares;
 use crate::board::Board;
 use crate::moves::Move;
 use crate::types::{Color, PieceType};
+use cache::{PageCache, DEFAULT_CAPACITY};
 use table::{Kind, ProbeError, TableFile, TableInfo, MAX_PIECES};
 
 /// Résultat d'une position avec un jeu parfait, du point de vue du camp au
@@ -168,32 +171,24 @@ impl Material {
     }
 }
 
-/// Une table : ses deux fichiers, ouverts à leur première consultation.
+/// Une table : ses deux fichiers, ouverts et leurs en-têtes décodés.
 struct TableEntry {
     /// Matériel du nom de la table (blancs à gauche).
     key: Material,
     info: TableInfo,
+    #[cfg_attr(not(test), allow(dead_code))]
     wdl_path: PathBuf,
-    dtz_path: Option<PathBuf>,
-    wdl: OnceLock<Option<TableFile>>,
-    dtz: OnceLock<Option<TableFile>>,
+    wdl: TableFile,
+    /// Absent si le fichier manque ou s'il est abîmé.
+    dtz: Option<TableFile>,
 }
 
 impl TableEntry {
-    /// Le fichier `kind`, ouvert s'il ne l'est pas encore (`None` s'il manque
-    /// ou s'il est abîmé : le défaut est signalé une fois).
     fn file(&self, kind: Kind) -> Option<&TableFile> {
-        let (cell, path) = match kind {
-            Kind::Wdl => (&self.wdl, Some(&self.wdl_path)),
-            Kind::Dtz => (&self.dtz, self.dtz_path.as_ref()),
-        };
-        cell.get_or_init(|| {
-            let path = path?;
-            TableFile::open(path, kind, &self.info)
-                .map_err(|err| eprintln!("info string syzygy: {err}"))
-                .ok()
-        })
-        .as_ref()
+        match kind {
+            Kind::Wdl => Some(&self.wdl),
+            Kind::Dtz => self.dtz.as_ref(),
+        }
     }
 }
 
@@ -204,6 +199,11 @@ pub struct Tablebases {
     index: HashMap<Material, usize>,
     max_pieces: usize,
     dtz_files: usize,
+    /// Pages des fichiers lues pendant les consultations.
+    cache: PageCache,
+    /// Fichiers trouvés mais impossibles à lire (abîmés, illisibles), avec
+    /// la raison.
+    errors: Vec<String>,
 }
 
 /// Séparateur des dossiers dans `SyzygyPath`, comme pour la variable `PATH`.
@@ -214,9 +214,15 @@ const PATH_SEPARATOR: char = ':';
 
 impl Tablebases {
     /// Cherche les fichiers de tables dans les dossiers de `paths`, séparés
-    /// par `;` sous Windows et `:` ailleurs. Les fichiers ne sont pas encore
-    /// lus : seuls leurs noms comptent.
+    /// par `;` sous Windows et `:` ailleurs, les ouvre et décode leurs
+    /// en-têtes. Une table dont le fichier de résultats est abîmé est écartée
+    /// (voir [`Tablebases::errors`]).
     pub fn open(paths: &str) -> Tablebases {
+        Tablebases::open_with_cache(paths, DEFAULT_CAPACITY)
+    }
+
+    /// Comme [`Tablebases::open`], avec un cache de `cache_bytes` octets.
+    fn open_with_cache(paths: &str, cache_bytes: usize) -> Tablebases {
         let mut wdl: HashMap<String, PathBuf> = HashMap::new();
         let mut dtz: HashMap<String, PathBuf> = HashMap::new();
         for dir in paths
@@ -245,6 +251,15 @@ impl Tablebases {
             index: HashMap::new(),
             max_pieces: 0,
             dtz_files: 0,
+            cache: PageCache::new(cache_bytes),
+            errors: Vec::new(),
+        };
+        let mut next_id = 0;
+        let mut open = |path: &PathBuf, kind: Kind, info: &TableInfo, errors: &mut Vec<String>| {
+            next_id += 1;
+            TableFile::open(path, kind, info, next_id)
+                .map_err(|err| errors.push(err))
+                .ok()
         };
         let mut names: Vec<_> = wdl.into_iter().collect();
         names.sort();
@@ -256,8 +271,13 @@ impl Tablebases {
             if info.piece_count > MAX_PIECES || tables.index.contains_key(&key) {
                 continue;
             }
-            let dtz_path = dtz.remove(&name);
-            tables.dtz_files += usize::from(dtz_path.is_some());
+            let Some(wdl_file) = open(&wdl_path, Kind::Wdl, &info, &mut tables.errors) else {
+                continue;
+            };
+            let dtz_file = dtz
+                .remove(&name)
+                .and_then(|path| open(&path, Kind::Dtz, &info, &mut tables.errors));
+            tables.dtz_files += usize::from(dtz_file.is_some());
             tables.max_pieces = tables.max_pieces.max(info.piece_count);
             let i = tables.entries.len();
             tables.index.insert(key, i);
@@ -266,12 +286,17 @@ impl Tablebases {
                 key,
                 info,
                 wdl_path,
-                dtz_path,
-                wdl: OnceLock::new(),
-                dtz: OnceLock::new(),
+                wdl: wdl_file,
+                dtz: dtz_file,
             });
         }
         tables
+    }
+
+    /// Fichiers trouvés mais écartés, avec la raison (un message par
+    /// fichier).
+    pub fn errors(&self) -> &[String] {
+        &self.errors
     }
 
     /// Nombre de tables de résultats trouvées.
@@ -311,7 +336,7 @@ impl Tablebases {
         // échange les couleurs.
         let flip =
             material != entry.key || (entry.info.symmetric && board.side_to_move() == Color::Black);
-        file.probe(board, &entry.info, flip, wdl)
+        file.probe(board, &entry.info, flip, wdl, &self.cache)
     }
 
     /// Résultat de `board`, en essayant d'abord les prises (et, si

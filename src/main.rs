@@ -206,6 +206,9 @@ fn cmd_syzygy(args: &[String]) -> ExitCode {
         }
     };
     let tables = Tablebases::open(folder);
+    for err in tables.errors() {
+        eprintln!("warning: {err}");
+    }
     println!("{board}\n");
     println!(
         "Tables: {} WDL, {} DTZ, up to {} pieces",

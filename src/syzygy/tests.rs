@@ -213,9 +213,8 @@ fn outcome(wdl: Wdl) -> i32 {
 /// - dans une position gagnée, un coup gagnant ne rallonge pas la distance.
 #[test]
 fn tables_are_consistent() {
-    let Some(all) = tables() else { return };
-    let path = std::env::var("SYZYGY_PATH").unwrap();
-    let mut names: Vec<String> = all
+    let Some(tables) = tables() else { return };
+    let mut names: Vec<String> = tables
         .entries
         .iter()
         .map(|entry| {
@@ -228,7 +227,6 @@ fn tables_are_consistent() {
         })
         .collect();
     names.sort();
-    drop(all);
     let per_table = std::env::var("SYZYGY_POSITIONS")
         .ok()
         .and_then(|n| n.parse().ok())
@@ -236,8 +234,6 @@ fn tables_are_consistent() {
     let mut rng = Rng::new(2026);
     let mut checked = 0;
     for name in &names {
-        // Une instance par table : la mémoire est rendue après chacune.
-        let tables = Tablebases::open(&path);
         for _ in 0..per_table {
             let mut board = random_position(name, &mut rng);
             let fen = board.to_fen();
@@ -284,6 +280,67 @@ fn tables_are_consistent() {
         }
     }
     eprintln!("{checked} positions vérifiées dans {} tables", names.len());
+}
+
+/// Tous les fichiers sont ouverts et leurs en-têtes décodés dès l'ouverture
+/// des tables : aucun n'est écarté, et chaque table a ses deux fichiers.
+#[test]
+fn headers_are_decoded_when_the_tables_are_opened() {
+    let Some(tables) = tables() else { return };
+    assert!(tables.errors().is_empty(), "{:?}", tables.errors());
+    assert_eq!(tables.dtz_files(), tables.wdl_files());
+    assert!(tables.entries.iter().all(|entry| entry.dtz.is_some()));
+}
+
+/// Les consultations donnent les mêmes valeurs quel que soit le cache : avec
+/// le cache par défaut, et avec le plus petit (une page par partie), qui
+/// remplace sans cesse ses pages.
+#[test]
+fn probes_do_not_depend_on_the_cache() {
+    let Some(tables) = tables() else { return };
+    let path = std::env::var("SYZYGY_PATH").unwrap();
+    let tiny = Tablebases::open_with_cache(&path, 0);
+    let mut rng = Rng::new(11);
+    let mut checked = 0;
+    for name in [
+        "KQvK", "KRvKB", "KPvKP", "KRPvKR", "KBNvK", "KQPvKQ", "KNNvKP", "KBBvKN",
+    ] {
+        for _ in 0..40 {
+            let mut board = random_position(name, &mut rng);
+            let fen = board.to_fen();
+            let expected = (tables.probe_wdl(&mut board), tables.probe_dtz(&mut board));
+            assert!(expected.0.is_some() && expected.1.is_some(), "{fen}");
+            let got = (tiny.probe_wdl(&mut board), tiny.probe_dtz(&mut board));
+            assert_eq!(got, expected, "{fen}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 320);
+    assert!(tiny.cache.pages() <= tiny.cache.capacity_pages());
+}
+
+/// Un fichier abîmé est écarté dès l'ouverture, avec la raison, et sa table
+/// ne compte pas.
+#[test]
+fn a_damaged_file_is_set_aside() {
+    let dir = std::env::temp_dir().join(format!("prime-syzygy-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Taille admise pour une table (un multiple de 64, plus 16 octets), mais
+    // rien de valable dedans.
+    std::fs::write(dir.join("KQvK.rtbw"), vec![0x5A; 64 * 3 + 16]).unwrap();
+    std::fs::write(dir.join("KRvK.rtbw"), [1, 2, 3]).unwrap();
+    let tables = Tablebases::open(dir.to_str().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(tables.wdl_files(), 0);
+    assert_eq!(tables.errors().len(), 2, "{:?}", tables.errors());
+    assert!(tables
+        .errors()
+        .iter()
+        .any(|e| e.contains("corrupted table")));
+    assert!(tables
+        .errors()
+        .iter()
+        .any(|e| e.contains("unexpected file size")));
 }
 
 /// Les tables jouent les deux camps : le camp qui gagne choisit un coup

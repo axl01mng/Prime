@@ -37,8 +37,12 @@
 //! - `Use NNUE` : évaluation par le réseau intégré (par défaut), ou par
 //!   l'évaluation classique ;
 //! - `OwnBook` : jouer les coups du livre d'ouvertures tant que la position y
-//!   figure (par défaut). Le livre ne répond qu'aux coups de partie (`go`
-//!   avec une pendule ou `movetime`) : une analyse cherche toujours ;
+//!   figure. Désactivé par défaut : une interface ou un testeur qui ne pense
+//!   pas à le couper ferait jouer à Prime les ouvertures de son livre au lieu
+//!   de celles qu'il lui donne. Le livre ne répond qu'aux coups de partie
+//!   (`go` avec une pendule ou `movetime`) : une analyse cherche toujours.
+//!   La partie contre Prime de la page web garde son livre (voir
+//!   [`crate::play`]) ;
 //! - `Book File` : un livre au format Polyglot, à la place du livre intégré
 //!   (voir [`crate::book`]) ;
 //! - `SyzygyPath` : dossier des tables de finales Syzygy (plusieurs dossiers
@@ -302,7 +306,7 @@ impl<W: Write + Send + 'static> UciEngine<W> {
             use_nnue: true,
             tablebases: None,
             syzygy: SyzygySettings::default(),
-            own_book: true,
+            own_book: false,
             book: None,
             rng: Rng::new(clock_seed()),
             stop: searcher.stop_flag(),
@@ -380,7 +384,7 @@ impl<W: Write + Send + 'static> UciEngine<W> {
             "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD} min 0 max {MAX_MOVE_OVERHEAD}"
         ));
         self.send("option name Use NNUE type check default true");
-        self.send("option name OwnBook type check default true");
+        self.send("option name OwnBook type check default false");
         self.send("option name Book File type string default <empty>");
         self.send("option name SyzygyPath type string default <empty>");
         let defaults = SyzygySettings::default();
@@ -549,16 +553,19 @@ impl<W: Write + Send + 'static> UciEngine<W> {
         }
     }
 
-    /// Option `SyzygyPath` : répertorie les tables des dossiers donnés (les
-    /// fichiers ne sont ouverts qu'à leur première consultation) et dit
-    /// combien il y en a. Vide, ou `<empty>` comme l'envoient certaines
-    /// interfaces : aucune table.
+    /// Option `SyzygyPath` : ouvre les tables des dossiers donnés, décode
+    /// leurs en-têtes (une recherche n'aura ainsi jamais de fichier à ouvrir)
+    /// et dit combien il y en a, après les fichiers écartés. Vide, ou
+    /// `<empty>` comme l'envoient certaines interfaces : aucune table.
     fn set_syzygy_path(&mut self, path: &str) {
         if path.is_empty() || path == "<empty>" {
             self.tablebases = None;
             return;
         }
         let tablebases = Tablebases::open(path);
+        for err in tablebases.errors() {
+            self.send(&format!("info string syzygy: {err}"));
+        }
         if tablebases.wdl_files() == 0 {
             self.send(&format!("info string no tablebase files found in {path}"));
             self.tablebases = None;
@@ -907,7 +914,7 @@ mod tests {
                 ),
                 "option name Move Overhead type spin default 30 min 0 max 5000".to_string(),
                 "option name Use NNUE type check default true".to_string(),
-                "option name OwnBook type check default true".to_string(),
+                "option name OwnBook type check default false".to_string(),
                 "option name Book File type string default <empty>".to_string(),
                 "option name SyzygyPath type string default <empty>".to_string(),
                 "option name SyzygyProbeDepth type spin default 1 min 1 max 100".to_string(),
@@ -1372,24 +1379,32 @@ mod tests {
             let moves = Book::builtin().moves(&board);
             moves.iter().map(|(mv, _)| mv.to_string()).collect()
         };
-        // Coup de partie : le livre répond, sans chercher.
+        // Livre activé, coup de partie : le livre répond, sans chercher.
+        let book_on = "setoption name OwnBook value true";
         for (position, moves) in [("startpos", ""), ("startpos moves e2e4 c7c5", "e2e4 c7c5")] {
             for go in ["go wtime 60000 btime 60000", "go movetime 1000"] {
-                let lines = run(&[&format!("position {position}"), go]);
+                let lines = run(&[book_on, &format!("position {position}"), go]);
                 let mv = bestmove(&lines);
                 assert!(book_moves(moves).contains(&mv), "{position} {go} : {mv}");
                 assert_eq!(lines[0], format!("info string book move {mv}"));
                 assert!(!lines.iter().any(|line| line.starts_with("info depth")));
             }
         }
-        // Analyse, ou livre désactivé : recherche.
+        // Analyse, ou livre désactivé (par défaut, ou explicitement) :
+        // recherche.
         for commands in [
-            ["position startpos", "go depth 3"],
+            [book_on, "position startpos", "go depth 3"],
             [
+                book_on,
                 "position startpos",
                 "go wtime 60000 btime 60000 searchmoves a2a3",
             ],
-            ["setoption name OwnBook value false", "go movetime 50"],
+            ["isready", "position startpos", "go movetime 50"],
+            [
+                book_on,
+                "setoption name OwnBook value false",
+                "go movetime 50",
+            ],
         ] {
             let lines = run(&commands);
             assert!(
@@ -1398,16 +1413,24 @@ mod tests {
             );
         }
         // Hors du livre : recherche.
-        let lines = run(&["position startpos moves a2a4 h7h5", "go movetime 50"]);
+        let lines = run(&[
+            book_on,
+            "position startpos moves a2a4 h7h5",
+            "go movetime 50",
+        ]);
         assert!(lines.iter().any(|line| line.starts_with("info depth")));
     }
 
     #[test]
     fn setoption_book() {
         let (mut engine, output) = engine();
-        engine.handle("setoption name OwnBook value FALSE");
+        // Désactivé par défaut.
         assert!(!engine.own_book);
         engine.handle("setoption name ownbook value true");
+        assert!(engine.own_book);
+        engine.handle("setoption name OwnBook value FALSE");
+        assert!(!engine.own_book);
+        engine.handle("setoption name OwnBook value TRUE");
         assert!(engine.own_book);
         engine.handle("setoption name OwnBook value maybe");
         engine.handle("setoption name Book File value no-such-book.bin");

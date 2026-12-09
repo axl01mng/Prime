@@ -352,7 +352,8 @@ fastchess.
 - **Livres Polyglot** : l'option `Book File` remplace le livre intégré par
   un livre au format Polyglot (`.bin`), celui que lisent la plupart des
   interfaces, et `prime book export` écrit le livre intégré dans ce format.
-  L'option `OwnBook` désactive le livre.
+  En UCI, l'option `OwnBook` active le livre (désactivé par défaut depuis
+  la v1.4) ; la partie contre Prime de la page web le garde.
 - **Notation algébrique** : lecture et écriture des coups comme dans un
   livre d'échecs (`Nf3`, `exd5`, `O-O`, `e8=Q+`), ambiguïtés levées (`Nbd7`,
   `R1e2`).
@@ -385,8 +386,9 @@ fastchess.
   code, les avertissements de Clippy, la plus ancienne version de Rust
   annoncée (1.70) et la construction de la page sont vérifiés aussi. Le
   benchmark de recherche y tourne sur les trois systèmes, et sa signature
-  (6 301 453 nœuds) est la même partout : sur un fil, la recherche est
-  déterministe (voir [Intégration continue](#intégration-continue)).
+  doit être partout celle qu'annonce le dépôt (`tests/bench-signature.txt`,
+  5 482 085 nœuds) : sur un fil, la recherche est déterministe (voir
+  [Intégration continue](#intégration-continue)).
 - **Exécutables pour trois systèmes** : quand une version est marquée d'un
   tag, GitHub compile Prime pour Windows, Linux (x86-64 et ARM64) et macOS
   (puce Apple et Intel), construit la page pour le navigateur, et prépare la
@@ -529,7 +531,7 @@ option name UCI_LimitStrength type check default false
 option name UCI_Elo type spin default 410 min 410 max 2750
 option name Move Overhead type spin default 30 min 0 max 5000
 option name Use NNUE type check default true
-option name OwnBook type check default true
+option name OwnBook type check default false
 option name Book File type string default <empty>
 option name SyzygyPath type string default <empty>
 option name SyzygyProbeDepth type spin default 1 min 1 max 100
@@ -570,7 +572,7 @@ d'ouvertures est annoncé par `info string book move <coup>`, sans recherche.
 | `setoption name UCI_Elo value <elo>` | force visée, en points Elo, quand `UCI_LimitStrength` est activée (410 à 2750) |
 | `setoption name Move Overhead value <ms>` | marge de temps réservée à chaque coup (30 ms par défaut, de 0 à 5000) |
 | `setoption name Use NNUE value <true\|false>` | évaluation par le réseau de neurones (par défaut) ou par l'évaluation classique |
-| `setoption name OwnBook value <true\|false>` | livre d'ouvertures (activé par défaut) : tant que la position y est, un coup de partie est joué sans chercher |
+| `setoption name OwnBook value <true\|false>` | livre d'ouvertures (désactivé par défaut) : tant que la position y est, un coup de partie est joué sans chercher |
 | `setoption name Book File value <fichier>` | livre au format Polyglot (`.bin`) à la place du livre intégré ; vide : livre intégré |
 | `setoption name SyzygyPath value <dossier>` | dossier des tables de finales Syzygy (plusieurs dossiers séparés par `;` sous Windows, `:` ailleurs) ; vide : sans tables |
 | `setoption name SyzygyProbeDepth value <n>` | profondeur restante minimale pour consulter les tables dans l'arbre (1 par défaut) |
@@ -628,11 +630,10 @@ qu'elle a trouvé. Sinon, c'est celui de la dernière profondeur terminée. La
 profondeur 1 va toujours à son terme, pour qu'il y ait toujours un coup à
 jouer ; un coup forcé (seul coup légal) est joué tout de suite.
 
-Exemple réel, 60 s plus 1 s par coup, depuis la position initiale (livre
-coupé : sinon, Prime y jouerait un coup du livre sans chercher) :
+Exemple réel, 60 s plus 1 s par coup, depuis la position initiale :
 
 ```text
-$ printf 'setoption name OwnBook value false\nposition startpos\ngo wtime 60000 btime 60000 winc 1000 binc 1000\n' | prime
+$ printf 'position startpos\ngo wtime 60000 btime 60000 winc 1000 binc 1000\n' | prime
 info depth 1 seldepth 1 score cp 22 nodes 22 nps 200364 hashfull 0 time 0 pv b1c3
 ...
 info depth 19 seldepth 28 score cp 45 nodes 2257147 nps 2123377 hashfull 377 time 1062 pv e2e4 e7e5 g1f3 b8c6 d2d4 e5d4 f3d4 g8f6 d4c6 b7c6 f1d3 d7d5 e4d5 c6d5 e1g1 f8e7 b1c3 e8g8 f1e1
@@ -903,6 +904,14 @@ Les tables se téléchargent à part, par exemple sur le site de lichess
 contient les 290 fichiers des finales de 3 à 5 pièces (940 Mo). Il suffit
 ensuite d'indiquer leur dossier dans l'option `SyzygyPath`.
 
+Depuis la v1.4, tous les fichiers sont ouverts et leurs en-têtes décodés dès
+que l'option est donnée, hors de toute recherche : un fichier abîmé est
+signalé tout de suite (`info string syzygy: …`) et mis de côté, au lieu de
+faire échouer une consultation en pleine partie. Les données, elles, sont
+lues par pages de 4 Ko au fil des consultations, et gardées dans un cache de
+16 Mo au plus : la mémoire reste bornée, quelle que soit la taille des
+tables, et les positions consultées souvent ne coûtent pas de lecture.
+
 `prime syzygy` montre ce que les tables disent d'une position, puis de
 chacun de ses coups :
 
@@ -974,14 +983,20 @@ des scores de mat : une interface le montre comme un avantage de 200 pions.
 
 ### Livre d'ouvertures
 
-Le livre intégré sert d'office : tant que la position y est, Prime joue un
-de ses coups sans chercher, et le dit dans une ligne `info string`. Cela ne
-vaut que pour un coup de partie (`go` avec la pendule, ou `movetime`) : une
-analyse (`go depth`, `go infinite`…) cherche toujours. Après 1.e4 e5 2.Nf3,
-par exemple (le coup est tiré au sort, il change d'une partie à l'autre) :
+En UCI, le livre intégré ne sert que si l'option `OwnBook` est activée :
+il est désactivé par défaut depuis la v1.4, pour qu'une interface ou un
+testeur qui ne pense pas à le couper ne fasse pas jouer à Prime ses propres
+ouvertures au lieu de celles qu'il lui donne. La partie contre Prime de la
+page web le garde. Une fois activé, tant que la position
+y est, Prime joue un de ses coups sans chercher, et le dit dans une ligne
+`info string`. Cela ne vaut que pour un coup de partie (`go` avec la
+pendule, ou `movetime`) : une analyse (`go depth`, `go infinite`…) cherche
+toujours. Après 1.e4 e5 2.Nf3, par exemple (le coup est tiré au sort, il
+change d'une partie à l'autre) :
 
 ```text
 $ prime
+setoption name OwnBook value true
 position startpos moves e2e4 e7e5 g1f3
 go wtime 60000 btime 60000 winc 1000 binc 1000
 info string book move b8c6
@@ -1104,7 +1119,9 @@ légaux.
 **Recherche.** Cherche chaque position de référence à une profondeur fixe,
 avec une table de transposition vidée avant chaque position, sur un seul fil
 sauf si on en demande plus. Avec un seul fil, le nombre total de nœuds est une
-signature : il ne change que si la recherche ou l'évaluation change.
+signature : il ne change que si la recherche ou l'évaluation change. La
+signature attendue est notée dans `tests/bench-signature.txt`, que
+l'intégration continue vérifie.
 
 Résultats de la v1.2 sur la machine de développement (`prime bench`, un seul
 fil). Les temps varient d'une exécution à l'autre : avec un code perft
@@ -1766,6 +1783,28 @@ en place. S'il existe, l'écart de chaque essai est plus petit que ce que
 marge d'avance du coup nul, la SEE des prises, le poids de l'historique
 dans les réductions, et chaque paramètre dans l'autre sens.
 
+**Quatrième réseau (v1.4).** Trois réseaux ont été appris sur les parties de
+la v1.3, chacun sur des positions différentes (voir
+[Entraîner le réseau](#entraîner-le-réseau)), et départagés par des SPRT
+[0, 10] à 10 s plus 0,1 s par coup, arbitrés par fastchess ; un moteur est
+ici un exécutable compilé avec le réseau à essayer :
+
+```sh
+tournament/match.sh --sprt 0,10 --concurrency 7 --name1 net4b --name2 v1.3.0 \
+    data/prime-net4b.exe v1.3.0
+```
+
+| réseau | positions apprises | adversaire | parties | score | points | Elo | verdict |
+|--------|--------------------|------------|--------:|------:|-------:|----:|---------|
+| A | 20 millions (parties de la v1.3) | B | 225 | +36 −91 =98 | 37,8 % | −87 ± 34 | H0 |
+| B | 40 millions (v1.1 et v1.3) | v1.3.0 | 270 | +116 −49 =105 | 62,4 % | +88 ± 33 | H1 |
+| C | 50 millions (v1.0, v1.1 et v1.3) | B | 873 | +263 −196 =414 | 53,8 % | +27 ± 17 | H1 |
+
+Aucune partie n'a été perdue au temps. A et B étant à environ 87 Elo l'un de
+l'autre, A ne vaut pas mieux que le réseau de la v1.3 : vingt millions de
+positions ne suffisent plus, même tirées de parties plus fortes. C a été
+retenu.
+
 **Contre Stockfish.** Les matchs entre versions mesurent des écarts, pas une
 force. Pour situer la v1.0, elle a affronté Stockfish 19 bridé : avec l'option
 `UCI_LimitStrength`, Stockfish joue au niveau demandé par `UCI_Elo` (de 1320 à
@@ -2140,6 +2179,41 @@ positions par seconde et par fil, contre 519 pour la v1.0). Contre la v1.1,
 le nouveau réseau marque 73,2 % des points sur 151 parties, environ +174 Elo
 (voir [Tournois](#tournois)).
 
+**Quatrième génération (v1.4).** Les parties de la v1.3 ont donné 20
+millions de nouvelles positions. Le fichier de données n'a pas d'en-tête (32
+octets par position) : plusieurs fichiers mis bout à bout en font un seul, et
+le réseau retenu a appris sur ces nouvelles positions ajoutées à celles des
+deuxième et troisième générations, 50 millions en tout :
+
+```text
+$ prime datagen 20000000 v14-gen4.bin --seed 4
+20000000 positions, 8 threads, 5000 nodes per move, network evaluation, seed 4
+19745/20000000 positions, 229 games (white 39 %, draws 26 %, black 35 %), 1968 positions/s, 10 s, 2 h 49 min left
+…
+20000000/20000000 positions, 234030 games (white 36 %, draws 27 %, black 37 %), 2791 positions/s, 1 h 59 min
+
+$ cat v10-gen2.bin v12-gen3.bin v14-gen4.bin > v14-gen234.bin
+$ prime train v14-gen234.bin v14-net4c.nnue
+50000000 positions (white wins 37 %, draws 26 %, black wins 37 %)
+30 epochs, batches of 16384, learning rate 0.001, result weight 0.3, 8 threads, seed 0
+epoch   1/30  train loss 0.014437  validation loss 0.011759  lr 9.97e-4  20 s
+epoch   2/30  train loss 0.011428  validation loss 0.011100  lr 9.89e-4  40 s
+…
+epoch  29/30  train loss 0.010078  validation loss 0.010222  lr 1.27e-5  9 min 27 s
+epoch  30/30  train loss 0.010075  validation loss 0.010222  lr 1.00e-5  9 min 47 s
+Network saved to v14-net4c.nnue
+```
+
+Trois réseaux ont été appris sur ces données, qui ne diffèrent que par les
+positions apprises : les 20 millions de la v1.3 seules, puis avec celles de
+la troisième génération (40 millions), puis avec celles des deux précédentes
+(50 millions). Les parties les ont départagés (voir [Tournois](#tournois)) :
+le premier ne vaut pas mieux que le réseau de la v1.3, le deuxième le bat
+d'environ 88 Elo, et le troisième bat le deuxième d'environ 27 Elo. Les
+positions des générations précédentes, pourtant tirées de parties plus
+faibles, comptent donc beaucoup : c'est la quantité de données qui fait la
+force du réseau, plus que la force des parties.
+
 **Intégration.** Le réseau est lu à la compilation : il suffit de le copier à
 sa place et de recompiler.
 
@@ -2322,8 +2396,8 @@ assertions de debug actives. Ils prennent quelques secondes et couvrent :
   si une recherche est en cours, `MultiPV`, `Skill Level`,
   `UCI_LimitStrength`, `UCI_Elo`, `OwnBook`, `Book File` avec un livre
   Polyglot temporaire, et `SyzygyPath` avec le score des tables et `tbhits`)
-  et `ucinewgame`, qui vide la table ; le livre ne répond qu'aux coups de
-  partie ; un niveau faible cherche peu et n'annonce qu'une variante ;
+  et `ucinewgame`, qui vide la table ; le livre, désactivé par défaut, ne
+  répond qu'aux coups de partie ; un niveau faible cherche peu et n'annonce qu'une variante ;
   recherche à 4 fils, à profondeur fixe puis infinie, arrêtée par `stop` ;
 - **UCI de bout en bout** (`tests/uci.rs`) : le programme est lancé comme le
   ferait une interface graphique, et piloté par son entrée et sa sortie
@@ -2347,8 +2421,11 @@ Actions :
 
 - sous **Linux, Windows et macOS** : compilation, `cargo test`, Clippy sans
   aucun avertissement, et le benchmark de recherche, dont la signature
-  s'affiche dans le résumé de l'exécution ; elle doit être la même sur les
-  trois systèmes ;
+  s'affiche dans le résumé de l'exécution ; elle doit être sur les trois
+  systèmes celle du fichier `tests/bench-signature.txt`, sinon le job
+  échoue. Un changement qui ne doit pas toucher à la recherche (un code plus
+  rapide, par exemple) est vérifié ainsi ; un changement qui la modifie, ou un
+  nouveau réseau, met le fichier à jour dans le même commit ;
 - la mise en forme du code (`cargo fmt --check`) ;
 - la compilation avec la plus ancienne version de Rust annoncée dans
   `Cargo.toml` (`rust-version`, 1.70) ;
@@ -2487,6 +2564,7 @@ src/
 ├── syzygy/
 │   ├── mod.rs        tables de finales : fichiers, consultation (résultat, distance), coups de la racine classés
 │   ├── table.rs      lecture d'une table : en-tête, décompression, index d'une position
+│   ├── cache.rs      cache des pages lues dans les fichiers, de taille bornée, partagé par les fils
 │   ├── maps.rs       numérotation des placements de pièces (rois, pions, pièces identiques)
 │   └── tests.rs      tests des tables (avec SYZYGY_PATH)
 ├── book/
@@ -2883,10 +2961,16 @@ Quelques choix techniques :
   mate alors les trois fois.
 - **Tables lues sans `unsafe`.** Les moteurs projettent d'ordinaire les
   fichiers des tables en mémoire (mmap), ce que la bibliothèque standard de
-  Rust ne sait pas faire sans code `unsafe`. Prime lit chaque fichier à sa
-  première consultation : en entier s'il fait au plus 64 Mo (toutes les
-  tables à 5 pièces) ; pour les plus gros, seul l'en-tête reste en mémoire,
-  et chaque consultation lit son bloc dans le fichier.
+  Rust ne sait pas faire sans code `unsafe`. Prime garde en mémoire
+  l'en-tête décodé de chaque fichier, lu à l'ouverture, et lit les données à
+  la demande, par pages de 4 Ko, avec des lectures à une position donnée
+  (`read_exact_at` sous Unix, `seek_read` sous Windows) que plusieurs fils
+  peuvent faire en même temps sur un même fichier. Les pages lues restent
+  dans un cache de 16 Mo, partagé par les fils et découpé en 16 parties
+  verrouillées séparément ; quand il est plein, l'algorithme de l'horloge
+  (CLOCK) remplace une page qui n'a pas servi depuis le dernier tour. Jusqu'à
+  la v1.3, les fichiers de 64 Mo au plus étaient lus en entier à leur
+  première consultation, en pleine recherche.
 - **Scores des tables.** Entre les évaluations (au plus ±20 000 centipions)
   et les mats (au-delà de 30 872), une bande de scores est réservée aux gains
   selon les tables : la recherche préfère un mat trouvé à un gain sûr, et un

@@ -9,9 +9,9 @@
 //! récursif », en une suite de valeurs.
 
 use std::fs::File;
-use std::io::{self, Read};
 use std::path::Path;
 
+use super::cache::{read_at, PageCache, Source};
 use super::maps::{maps, off_diagonal};
 use crate::bitboard::{squares, Bitboard};
 use crate::board::Board;
@@ -45,10 +45,8 @@ const FLAG_WIDE: u8 = 16;
 /// Toutes les positions ont la même valeur.
 const FLAG_SINGLE_VALUE: u8 = 128;
 
-/// Les fichiers jusqu'à cette taille (toutes les tables à 5 pièces) sont lus
-/// en entier à leur première consultation. Pour les plus gros, seul l'en-tête
-/// est gardé en mémoire, et chaque consultation lit son bloc dans le fichier.
-const MEMORY_LIMIT: u64 = 64 << 20;
+/// Début du fichier lu d'abord pour décoder l'en-tête, agrandi au besoin.
+const HEADER_PREFIX: u64 = 64 << 10;
 
 /// Nombre de symboles d'un code.
 const SYMBOLS: usize = 4096;
@@ -111,8 +109,8 @@ struct PairsData {
     symlen: Vec<u8>,
     /// Positions dans le fichier : index clairsemé (entrées de 6 octets),
     /// longueurs de blocs (16 bits), données compressées.
-    sparse_index: usize,
-    block_length: usize,
+    sparse_index: u64,
+    block_length: u64,
     data: u64,
     data_end: u64,
     /// Tables de distance : début de la correspondance de chaque résultat
@@ -121,13 +119,18 @@ struct PairsData {
     map_idx: [usize; 4],
 }
 
-/// Un fichier ouvert et son en-tête décodé.
+/// Un fichier ouvert et son en-tête décodé. Le reste (index clairsemé,
+/// longueurs des blocs, données compressées) se lit à la demande, à travers
+/// le cache des pages du jeu de tables.
 pub(super) struct TableFile {
     kind: Kind,
-    /// Tout le fichier, ou son en-tête quand `file` est présent.
+    /// Le début du fichier : groupes de pièces, codes de Huffman et, pour les
+    /// tables de distance, les correspondances.
     bytes: Vec<u8>,
-    /// Fichier où lire les blocs compressés, quand ils ne sont pas en mémoire.
-    file: Option<File>,
+    file: File,
+    /// Numéro du fichier dans le cache des pages.
+    id: u32,
+    len: u64,
     /// Sous-tables par camp au trait (2 ou 1).
     sides: usize,
     subtables: Vec<PairsData>,
@@ -155,37 +158,6 @@ fn le32(bytes: &[u8], at: usize) -> Result<u32, ProbeError> {
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-/// Lit `buf.len()` octets du fichier à partir de `offset`.
-#[cfg(unix)]
-fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.read_exact_at(buf, offset)
-}
-
-/// Lit `buf.len()` octets du fichier à partir de `offset`.
-#[cfg(windows)]
-fn read_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        match file.seek_read(buf, offset) {
-            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(n) => {
-                buf = &mut buf[n..];
-                offset += n as u64;
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
-}
-
-/// Lit `buf.len()` octets du fichier à partir de `offset`.
-#[cfg(not(any(unix, windows)))]
-fn read_at(_file: &File, _buf: &mut [u8], _offset: u64) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
-}
-
 /// Code d'une pièce dans les fichiers : 1 à 6 pour les blancs (pion à roi),
 /// 9 à 14 pour les noirs.
 fn piece_code(piece: Piece) -> u8 {
@@ -193,11 +165,17 @@ fn piece_code(piece: Piece) -> u8 {
 }
 
 impl TableFile {
-    /// Ouvre un fichier et décode son en-tête. Le fichier doit correspondre au
+    /// Ouvre un fichier et décode son en-tête ; `id` le distingue des autres
+    /// fichiers dans le cache des pages. Le fichier doit correspondre au
     /// matériel `info`.
-    pub(super) fn open(path: &Path, kind: Kind, info: &TableInfo) -> Result<TableFile, String> {
+    pub(super) fn open(
+        path: &Path,
+        kind: Kind,
+        info: &TableInfo,
+        id: u32,
+    ) -> Result<TableFile, String> {
         let describe = |err: &dyn std::fmt::Display| format!("{}: {err}", path.display());
-        let mut file = File::open(path).map_err(|err| describe(&err))?;
+        let file = File::open(path).map_err(|err| describe(&err))?;
         let len = file.metadata().map_err(|err| describe(&err))?.len();
         if len % 64 != 16 {
             return Err(describe(&"unexpected file size"));
@@ -205,35 +183,28 @@ impl TableFile {
         let mut table = TableFile {
             kind,
             bytes: Vec::new(),
-            file: None,
+            file,
+            id,
+            len,
             sides: 1,
             subtables: Vec::new(),
             map: 0,
         };
-        if len <= MEMORY_LIMIT {
-            file.read_to_end(&mut table.bytes)
-                .map_err(|err| describe(&err))?;
-            table
-                .parse(info, len)
-                .map_err(|_| describe(&"corrupted table"))?;
-            return Ok(table);
-        }
-        // Gros fichier : l'en-tête d'abord (sa structure tient en général
-        // dans le premier mégaoctet), puis tout ce qui précède les données.
-        let mut prefix = 1 << 20;
+        // L'en-tête tient en général dans le premier bloc lu ; sinon, on lit
+        // un début de fichier quatre fois plus long, jusqu'au fichier entier.
+        let mut prefix = HEADER_PREFIX;
         let header_len = loop {
             let n = prefix.min(len);
             table.bytes = vec![0; n as usize];
-            read_at(&file, &mut table.bytes, 0).map_err(|err| describe(&err))?;
+            read_at(&table.file, &mut table.bytes, 0).map_err(|err| describe(&err))?;
             match table.parse(info, len) {
                 Ok(header_len) => break header_len,
                 Err(_) if n < len => prefix *= 4,
                 Err(_) => return Err(describe(&"corrupted table")),
             }
         };
-        table.bytes = vec![0; header_len];
-        read_at(&file, &mut table.bytes, 0).map_err(|err| describe(&err))?;
-        table.file = Some(file);
+        table.bytes.truncate(header_len);
+        table.bytes.shrink_to_fit();
         Ok(table)
     }
 
@@ -243,9 +214,9 @@ impl TableFile {
         &self.subtables[file * self.sides + side % self.sides]
     }
 
-    /// Décode l'en-tête ; renvoie la longueur de tout ce qui précède les
-    /// données compressées. Une erreur vient d'un fichier abîmé, ou d'un
-    /// début de fichier trop court pour la structure de l'en-tête.
+    /// Décode l'en-tête ; renvoie sa longueur, jusqu'au début de l'index
+    /// clairsemé. Une erreur vient d'un fichier abîmé, ou d'un début de
+    /// fichier trop court pour l'en-tête.
     #[allow(clippy::needless_range_loop)] // numéros de pièces, comme la référence
     fn parse(&mut self, info: &TableInfo, file_len: u64) -> Result<usize, ProbeError> {
         let bytes = &self.bytes;
@@ -330,14 +301,13 @@ impl TableFile {
         // sous-table alignée sur 64 octets.
         let mut q = p as u64;
         for d in subtables.iter_mut() {
-            d.sparse_index = q as usize;
+            d.sparse_index = q;
             q += d.sparse_index_size * 6;
         }
         for d in subtables.iter_mut() {
-            d.block_length = q as usize;
+            d.block_length = q;
             q += u64::from(d.block_length_size) * 2;
         }
-        let header_len = align64(q);
         for d in subtables.iter_mut() {
             q = align64(q);
             d.data = q;
@@ -351,7 +321,7 @@ impl TableFile {
         self.sides = sides;
         self.subtables = subtables;
         self.map = map;
-        Ok(header_len as usize)
+        Ok(p)
     }
 
     /// Valeur stockée pour `board`. `flip` échange les couleurs (et retourne
@@ -367,9 +337,10 @@ impl TableFile {
         info: &TableInfo,
         flip: bool,
         wdl: i32,
+        cache: &PageCache,
     ) -> Result<i32, ProbeError> {
         let (side, file, idx) = self.encode(board, info, flip)?;
-        let value = self.decompress(self.subtable(side, file), idx)?;
+        let value = self.decompress(self.subtable(side, file), idx, cache)?;
         match self.kind {
             Kind::Wdl => Ok(i32::from(value) - 2),
             Kind::Dtz => self.map_score(file, value, wdl),
@@ -554,8 +525,21 @@ impl TableFile {
         Ok((side, file, idx))
     }
 
+    /// Lit `buf.len()` octets du fichier à partir de `offset`, à travers le
+    /// cache des pages.
+    fn read(&self, cache: &PageCache, offset: u64, buf: &mut [u8]) -> Result<(), ProbeError> {
+        let source = Source {
+            id: self.id,
+            file: &self.file,
+            len: self.len,
+        };
+        cache
+            .read(&source, offset, buf)
+            .map_err(|_| ProbeError::Broken)
+    }
+
     /// Valeur d'index `idx` de la sous-table `d`.
-    fn decompress(&self, d: &PairsData, idx: u64) -> Result<u16, ProbeError> {
+    fn decompress(&self, d: &PairsData, idx: u64, cache: &PageCache) -> Result<u16, ProbeError> {
         if d.flags & FLAG_SINGLE_VALUE != 0 {
             return Ok(u16::from(d.min_sym_len));
         }
@@ -567,15 +551,20 @@ impl TableFile {
         if k >= d.sparse_index_size || d.block_length_size == 0 {
             return Err(ProbeError::Broken);
         }
-        let entry = d.sparse_index + 6 * k as usize;
-        let mut block = le32(&self.bytes, entry)? as usize;
-        let mut offset = i64::from(le16(&self.bytes, entry + 4)?);
+        let mut entry = [0; 6];
+        self.read(cache, d.sparse_index + 6 * k, &mut entry)?;
+        let mut block = le32(&entry, 0)? as usize;
+        let mut offset = i64::from(le16(&entry, 4)?);
         offset += (idx % d.span) as i64 - (d.span / 2) as i64;
         let block_count = d.block_length_size as usize;
         if block >= block_count {
             block = block_count - 1;
         }
-        let block_length = |i: usize| le16(&self.bytes, d.block_length + 2 * i).map(i64::from);
+        let block_length = |i: usize| -> Result<i64, ProbeError> {
+            let mut length = [0; 2];
+            self.read(cache, d.block_length + 2 * i as u64, &mut length)?;
+            Ok(i64::from(u16::from_le_bytes(length)))
+        };
         while offset < 0 && block > 0 {
             block -= 1;
             offset += block_length(block)? + 1;
@@ -592,18 +581,8 @@ impl TableFile {
             return Err(ProbeError::Broken);
         }
         let len = (d.block_size + 8).min(d.data_end - start) as usize;
-        let mut buffer = Vec::new();
-        let bytes: &[u8] = match &self.file {
-            None => self
-                .bytes
-                .get(start as usize..start as usize + len)
-                .ok_or(ProbeError::Broken)?,
-            Some(file) => {
-                buffer.resize(len, 0);
-                read_at(file, &mut buffer, start).map_err(|_| ProbeError::Broken)?;
-                &buffer
-            }
-        };
+        let mut bytes = vec![0; len];
+        self.read(cache, start, &mut bytes)?;
         let be32 = |at: usize| {
             bytes
                 .get(at..at + 4)

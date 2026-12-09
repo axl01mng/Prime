@@ -41,12 +41,21 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
       # La signature du benchmark (nombre total de nœuds) doit être la même
-      # sur tous les systèmes : la recherche sur un seul fil est déterministe.
+      # sur tous les systèmes, puisque la recherche sur un seul fil est
+      # déterministe, et égale à celle de tests/bench-signature.txt : une
+      # modification censée ne pas changer la recherche (un générateur de
+      # coups plus rapide, par exemple) est vérifiée ainsi, et celle qui la
+      # change doit mettre le fichier à jour.
       - name: Benchmark
         run: |
           ./target/release/prime bench search | tee bench.txt
           nodes=$(awk '$1 == "total" { print $2 }' bench.txt)
-          echo "::notice title=Benchmark (${{ matrix.os }})::signature $nodes nœuds"
+          expected=$(tr -d '[:space:]' < tests/bench-signature.txt)
+          if [ "$nodes" != "$expected" ]; then
+            echo "::error title=Benchmark (${{ matrix.os }})::signature $nodes nœuds, $expected attendus (tests/bench-signature.txt)"
+            exit 1
+          fi
+          echo "::notice title=Benchmark (${{ matrix.os }})::signature $nodes nœuds, conforme"
 
   format:
     name: Mise en forme
