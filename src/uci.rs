@@ -1268,10 +1268,12 @@ mod tests {
         assert_eq!(hash_entries(&engine), 65_536);
 
         // Une même recherche répétée coûte bien moins cher, sauf après
-        // `Clear Hash` ou `ucinewgame`, qui vident la table.
+        // `Clear Hash` ou `ucinewgame`, qui vident la table. Pas trop peu
+        // profonde : à la profondeur 5, la table ne fait presque rien gagner,
+        // et selon le réseau la seconde recherche peut coûter autant.
         let nodes_of = |engine: &mut UciEngine<Output>| {
             output.clear();
-            engine.handle("go depth 5");
+            engine.handle("go depth 8");
             engine.finish();
             let lines = output.lines();
             let last_info = lines.iter().rev().find(|l| l.starts_with("info")).unwrap();
