@@ -225,6 +225,14 @@
   .moves .pad { color: var(--muted); }
   .moves .mv[data-ply] { cursor: pointer; }
   .moves .mv[data-ply]:hover { color: #fff; text-decoration: underline; text-underline-offset: 3px; }
+  /* Courbe d'évaluation : la part des blancs monte du bas, comme dans la barre. */
+  .curve { position: relative; flex: none; height: 60px; border-top: 1px solid var(--line); background: #403d39; cursor: pointer; touch-action: none; }
+  .curve svg { display: block; width: 100%; height: 100%; }
+  .curve .area { fill: #f2f0ea; }
+  .curve .mid { stroke: rgba(140, 136, 128, .8); stroke-width: 1; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
+  .curve .at { stroke: var(--accent-hover); stroke-width: 2; vector-effect: non-scaling-stroke; }
+  .curve .hover { stroke: #e2a33a; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+  .curve-tip { position: absolute; bottom: calc(100% + 6px); z-index: 2; padding: 4px 8px; border-radius: 5px; background: #161513; box-shadow: 0 4px 12px rgba(0, 0, 0, .45); color: var(--text); font-size: .78rem; font-weight: 650; white-space: nowrap; transform: translateX(-50%); pointer-events: none; }
   .nav { display: grid; grid-template-columns: auto auto 1fr auto auto; align-items: center; gap: 6px; padding: 8px 16px; border-top: 1px solid var(--line); }
   .nav .btn { padding: 6px 10px; }
   .nav .btn svg { width: 16px; height: 16px; }
@@ -355,6 +363,10 @@
           <div class="detail" id="detail"></div>
         </div>
         <div class="moves" id="moves" aria-label="Coups joués (un clic revoit la position)"></div>
+        <div class="curve" id="curve">
+          <svg viewBox="0 0 100 40" preserveAspectRatio="none" role="img" id="curve-svg" aria-label="Courbe d'évaluation de la partie"></svg>
+          <div class="curve-tip" id="curve-tip" hidden></div>
+        </div>
         <div class="nav" role="group" aria-label="Revoir la partie">
           <button class="btn" id="nav-first" type="button" title="Début de la partie (Origine)" aria-label="Début de la partie"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5v14"/><path d="m18 6-6 6 6 6"/></svg></button>
           <button class="btn" id="nav-prev" type="button" title="Coup précédent (←)" aria-label="Coup précédent"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button>
@@ -401,7 +413,7 @@
           </div>
         </div>
         <label class="switch"><span>Livre d'ouvertures</span><input type="checkbox" id="book"><span class="knob" aria-hidden="true"></span></label>
-        <label class="switch"><span>Barre d'évaluation</span><input type="checkbox" id="show-eval"><span class="knob" aria-hidden="true"></span></label>
+        <label class="switch"><span>Évaluation (barre et courbe)</span><input type="checkbox" id="show-eval"><span class="knob" aria-hidden="true"></span></label>
         <label class="switch"><span>Sons</span><input type="checkbox" id="sound"><span class="knob" aria-hidden="true"></span></label>
         <div class="setting">
           <div class="label"><label for="fen-input">Partir d'une position (FEN)</label></div>
@@ -821,6 +833,7 @@ function render() {
   renderBoard();
   renderMarks();
   renderReview();
+  renderCurve();
   renderCards();
   renderEval();
   renderStatus();
@@ -931,6 +944,14 @@ function onInfo(line) {
   renderEval();
 }
 
+// Part des blancs d'après une évaluation (point de vue des blancs) : leurs
+// chances de gain selon l'échelle Elo (4 pions d'avance remplissent 91 % de
+// la barre), sans jamais la remplir ; un mat la remplit.
+function shareOf(kind, value) {
+  if (kind === 'mate') return value > 0 ? 1 : value < 0 ? 0 : 0.5;
+  return Math.min(0.97, Math.max(0.03, 1 / (1 + 10 ** (-value / 400))));
+}
+
 // Évaluation à montrer : celle de la recherche en cours, sinon celle du
 // dernier coup de Prime (point de vue des blancs), ou le résultat.
 function currentEval() {
@@ -961,9 +982,7 @@ function currentEval() {
     const side = value > 0 ? 'les blancs' : 'les noirs';
     return { share: value > 0 ? 1 : 0, text: `M${Math.abs(value)}`, label: `mat en ${Math.abs(value)} pour ${side}` };
   }
-  // Part des blancs : leurs chances de gain selon l'échelle Elo (4 pions
-  // d'avance remplissent 91 % de la barre), sans jamais la remplir.
-  const share = Math.min(0.97, Math.max(0.03, 1 / (1 + 10 ** (-value / 400))));
+  const share = shareOf('cp', value);
   const pawns = Math.abs(value) / 100;
   const sign = value > 0 ? '+' : value < 0 ? '−' : '';
   return {
@@ -1203,6 +1222,97 @@ function moveSound(beforeFen, uci, state) {
     const enPassant = pieces[from] && pieces[from].type === 'p' && from[0] !== to[0];
     sound(pieces[to] || enPassant ? 'capture' : 'move');
   }
+}
+
+// ——— Courbe d'évaluation ———
+
+// Demi-coups que couvre la courbe : la partie, et au moins 20.
+const curveSpan = () => Math.max(view.state ? view.state.uci.length : 0, 20);
+
+// Dernière évaluation de Prime à `ply` demi-coups ou avant : [type, valeur]
+// du point de vue des blancs, ou null.
+function evalAt(ply) {
+  let latest = -1;
+  let found = null;
+  for (const [at, entry] of view.evals) {
+    if (at <= ply && at > latest) {
+      latest = at;
+      found = entry;
+    }
+  }
+  return found;
+}
+
+function evalLabel(entry) {
+  if (!entry) return '0,00';
+  const [kind, value] = entry;
+  const sign = value > 0 ? '+' : value < 0 ? '−' : '';
+  if (kind === 'mate') return `${sign}M${Math.abs(value)}`;
+  return `${sign}${(Math.abs(value) / 100).toFixed(2).replace('.', ',')}`;
+}
+
+// Le coup qui mène à `ply` demi-coups, numéroté : « 12. ♘f3 », « 12… e5 ».
+function moveLabel(ply) {
+  const start = startOf();
+  const slot = ply - 1 + (start.turn === 'black' ? 1 : 0);
+  const number = start.number + Math.floor(slot / 2);
+  return `${number}${slot % 2 === 0 ? '.' : '…'}${NBSP}${fan(view.state.moves[ply - 1])}`;
+}
+
+function renderCurve() {
+  const box = $('curve');
+  box.hidden = !settings.evalbar;
+  const state = view.state;
+  if (box.hidden || !state) return;
+  const count = state.uci.length;
+  const span = curveSpan();
+  const x = (ply) => ((ply / span) * 100).toFixed(2);
+  const y = (share) => ((1 - share) * 40).toFixed(2);
+  // Départ à égalité, chaque évaluation de Prime, puis le résultat.
+  const points = [[0, 0.5]];
+  for (const [ply, [kind, value]] of [...view.evals].sort((a, b) => a[0] - b[0])) {
+    if (ply <= count) points.push([ply, shareOf(kind, value)]);
+  }
+  if (state.status !== 'playing') {
+    points.push([count, state.status === 'checkmate' ? (state.turn === 'black' ? 1 : 0) : 0.5]);
+  }
+  const last = points[points.length - 1][1];
+  const line = points.map(([ply, share]) => `L${x(ply)} ${y(share)}`).join(' ');
+  const shown = view.cursor === null ? count : view.cursor;
+  $('curve-svg').innerHTML = `<path class="area" d="M0 40 ${line} L${x(count)} ${y(last)} L${x(count)} 40Z"/>`
+    + '<line class="mid" x1="0" y1="20" x2="100" y2="20"/>'
+    + `<line class="at" x1="${x(shown)}" y1="0" x2="${x(shown)}" y2="40"/>`
+    + '<line class="hover" id="curve-hover" x1="0" y1="0" x2="0" y2="40" visibility="hidden"/>';
+  $('curve-svg').setAttribute('aria-label', `Courbe d'évaluation de la partie : ${points.length - 1} évaluations de Prime, la dernière ${evalLabel(evalAt(count))} pour les blancs`);
+}
+
+// Demi-coups sous le pointeur, dans la partie.
+function curvePly(event) {
+  const rect = $('curve').getBoundingClientRect();
+  const ply = Math.round(((event.clientX - rect.left) / rect.width) * curveSpan());
+  return Math.max(0, Math.min(view.state.uci.length, ply));
+}
+
+function curveHover(event) {
+  if (!view.state) return;
+  const ply = curvePly(event);
+  const hover = $('curve-hover');
+  const at = ((ply / curveSpan()) * 100).toFixed(2);
+  hover.setAttribute('x1', at);
+  hover.setAttribute('x2', at);
+  hover.setAttribute('visibility', 'visible');
+  const tip = $('curve-tip');
+  tip.textContent = ply === 0 ? `Départ${NBSP}: ${evalLabel(null)}` : `Après ${moveLabel(ply)}${NBSP}: ${evalLabel(evalAt(ply))}`;
+  tip.hidden = false;
+  const width = $('curve').clientWidth;
+  const left = (ply / curveSpan()) * width;
+  const half = tip.offsetWidth / 2 + 4;
+  tip.style.left = `${Math.max(half, Math.min(width - half, left))}px`;
+}
+
+function curveLeave() {
+  $('curve-tip').hidden = true;
+  $('curve-hover')?.setAttribute('visibility', 'hidden');
 }
 
 // ——— Revoir la partie ———
@@ -1787,6 +1897,7 @@ function bindControls() {
     settings.evalbar = showEval.checked;
     store();
     renderEval();
+    renderCurve();
   });
   for (const name of ['game', 'settings']) {
     $(`tab-${name}`).addEventListener('click', () => showTab(name));
@@ -1806,6 +1917,11 @@ function bindControls() {
   $('nav-prev').addEventListener('click', () => goTo((view.cursor === null ? view.state.uci.length : view.cursor) - 1));
   $('nav-next').addEventListener('click', () => goTo((view.cursor === null ? Infinity : view.cursor) + 1));
   $('nav-last').addEventListener('click', () => goTo(Infinity));
+  $('curve').addEventListener('pointermove', curveHover);
+  $('curve').addEventListener('pointerleave', curveLeave);
+  $('curve').addEventListener('click', (event) => {
+    if (view.state) goTo(curvePly(event));
+  });
   $('moves').addEventListener('click', (event) => {
     const cell = event.target.closest('.mv[data-ply]');
     if (cell) goTo(Number(cell.dataset.ply));

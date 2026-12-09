@@ -564,13 +564,16 @@ s'affichent de la même façon sur tous les systèmes.
   clic gauche les efface.
 - **Régler** : dans l'onglet « Réglages », son camp (blancs, noirs ou au
   hasard), le niveau de Prime, de 0 à 20, avec sa force en points Elo, son
-  temps de réflexion par coup (de 0,5 à 10 s), son livre d'ouvertures, la
-  barre d'évaluation, les sons et l'échiquier (vert, bois ou bleu).
+  temps de réflexion par coup (de 0,5 à 10 s), son livre d'ouvertures,
+  l'évaluation (barre et courbe), les sons et l'échiquier (vert, bois ou
+  bleu).
 - **Suivre** : pendant que Prime réfléchit, la page montre sa profondeur,
   son évaluation et sa vitesse ; ensuite, son coup et ce qu'il en pense. Une
   barre à gauche de l'échiquier montre son évaluation du point de vue des
   blancs : elle bouge pendant sa réflexion, garde ensuite sa dernière
-  évaluation, et donne le résultat en fin de partie. Les coups joués
+  évaluation, et donne le résultat en fin de partie. Sous la liste des
+  coups, une courbe retrace ses évaluations au fil de la partie ; son survol
+  donne le coup et l'évaluation, un clic revoit la position. Les coups joués
   s'affichent en notation figurine, l'avance matérielle à côté de chaque
   camp.
 - **Revenir en arrière** : « Reprendre » annule le dernier coup du joueur
