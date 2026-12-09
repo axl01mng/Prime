@@ -214,6 +214,7 @@
   .moves > div { padding: 5px 8px; }
   .moves > :nth-child(6n+1), .moves > :nth-child(6n+2), .moves > :nth-child(6n+3) { background: var(--row); }
   .moves .num { padding-left: 16px; color: var(--muted); }
+  .moves .pad { color: var(--muted); }
   .moves .mv { font-weight: 650; }
   .moves .mv.current { border-radius: 4px; background: var(--button-hover); color: #fff; font-weight: 800; }
   .moves .empty, .moves .result { grid-column: 1 / -1; padding: 12px; color: var(--muted); text-align: center; }
@@ -226,6 +227,10 @@
   .setting .label { display: flex; justify-content: space-between; gap: 8px; font-size: .88rem; font-weight: 700; }
   .setting .label output { color: var(--muted); font-weight: 650; font-variant-numeric: tabular-nums; }
   .hint { margin: 0; color: var(--muted); font-size: .8rem; }
+  .hint.error { color: #ef8a80; }
+  .fen-row { display: flex; gap: 8px; }
+  .fen-row input { flex: 1 1 auto; min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-head); color: var(--text); font: .8rem/1.3 ui-monospace, Consolas, "Cascadia Mono", monospace; }
+  .fen-row input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   .segmented { position: relative; display: grid; grid-auto-columns: 1fr; grid-auto-flow: column; gap: 4px; }
   .segmented input { position: absolute; opacity: 0; pointer-events: none; }
   .segmented label { padding: 8px 4px; border-radius: 6px; background: var(--button); color: var(--muted); font-size: .86rem; font-weight: 700; text-align: center; white-space: nowrap; cursor: pointer; }
@@ -375,6 +380,14 @@
         <label class="switch"><span>Livre d'ouvertures</span><input type="checkbox" id="book"><span class="knob" aria-hidden="true"></span></label>
         <label class="switch"><span>Barre d'évaluation</span><input type="checkbox" id="show-eval"><span class="knob" aria-hidden="true"></span></label>
         <label class="switch"><span>Sons</span><input type="checkbox" id="sound"><span class="knob" aria-hidden="true"></span></label>
+        <div class="setting">
+          <div class="label"><label for="fen-input">Partir d'une position (FEN)</label></div>
+          <div class="fen-row">
+            <input type="text" id="fen-input" spellcheck="false" autocomplete="off" placeholder="rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1">
+            <button class="btn" id="fen-play" type="button">Jouer</button>
+          </div>
+          <p class="hint error" id="fen-error" hidden></p>
+        </div>
       </div>
 
       <div class="controls">
@@ -483,9 +496,41 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const randomSeed = () => crypto.getRandomValues(new Uint32Array(1))[0];
 const fileOf = (square) => FILES.indexOf(square[0]);
 const fan = (san) => san.replace(/[KQRBN]/g, (letter) => FIGURINES[letter] + TEXT);
-// Camp qui a joué le coup d'indice `index` : les parties partent de la
-// position initiale.
-const moverOf = (index) => (index % 2 === 0 ? 'white' : 'black');
+// Camp au trait et numéro du coup au départ de la partie (position
+// initiale, ou celle d'un FEN : view.startFen).
+function startOf() {
+  const fields = (view.startFen || START_FEN).split(' ');
+  return { turn: fields[1] === 'b' ? 'black' : 'white', number: Number(fields[5]) || 1 };
+}
+// Camp qui a joué le coup d'indice `index` de la partie.
+const moverOf = (index) => (index % 2 === 0 ? startOf().turn : other(startOf().turn));
+
+// Ce qui cloche dans un FEN, ou null s'il est bien formé (le moteur vérifie
+// le reste). Le FEN est pris avec ses champs séparés par une espace.
+function fenProblem(fen) {
+  const fields = fen.split(' ');
+  if (fields.length < 4 || fields.length > 6) return 'il faut de 4 à 6 champs, séparés par des espaces';
+  const rows = fields[0].split('/');
+  const width = (row) => [...row].reduce((sum, char) => sum + (char >= '1' && char <= '8' ? Number(char) : 1), 0);
+  if (rows.length !== 8 || rows.some((row) => !/^[pnbrqkPNBRQK1-8]+$/.test(row) || width(row) !== 8)) {
+    return 'la position doit décrire 8 rangées de 8 cases';
+  }
+  if ((fields[0].match(/K/g) || []).length !== 1 || (fields[0].match(/k/g) || []).length !== 1) {
+    return 'il faut un roi de chaque couleur';
+  }
+  if (!/^[wb]$/.test(fields[1])) return 'le trait se note w (blancs) ou b (noirs)';
+  if (!/^(-|K?Q?k?q?)$/.test(fields[2])) return 'les roques se notent K, Q, k, q ou -';
+  if (!/^(-|[a-h][36])$/.test(fields[3])) return 'la prise en passant se note par sa case (e3, d6…) ou -';
+  if (fields.length > 4 && !/^\d+$/.test(fields[4])) return 'le compteur des 50 coups doit être un nombre';
+  if (fields.length > 5 && !/^[1-9]\d*$/.test(fields[5])) return 'le numéro du coup doit être un nombre';
+  return null;
+}
+
+// Le FEN complété à 6 champs.
+function fullFen(fen) {
+  const fields = fen.split(' ');
+  return [...fields, '0', '1'].slice(0, 6).join(' ');
+}
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
 // Réglages, gardés d'une visite à l'autre avec la partie en cours.
@@ -505,6 +550,7 @@ const view = {
   info: null,        // dernière ligne info de la recherche en cours
   lastPrime: null,   // dernier coup de Prime
   evals: new Map(),  // évaluations de Prime à ses coups, du point de vue des blancs, par nombre de demi-coups joués
+  startFen: null,    // position de départ de la partie, si ce n'est pas la position initiale
   optimistic: null,  // position affichée en attendant la réponse au coup du joueur
   optimisticMove: null,
   fatal: null,       // le moteur n'a pas pu démarrer
@@ -615,13 +661,14 @@ function loadStorage() {
     const evals = Array.isArray(game.evals) ? game.evals.filter((entry) => Array.isArray(entry)
       && Number.isInteger(entry[0]) && Array.isArray(entry[1])
       && ['cp', 'mate'].includes(entry[1][0]) && Number.isInteger(entry[1][1])) : [];
-    savedGame = { player: game.player, uci: game.uci, evals };
+    const start = typeof game.start === 'string' && !fenProblem(game.start) ? game.start : null;
+    savedGame = { player: game.player, uci: game.uci, evals, start };
   }
 }
 
 function store() {
   try {
-    const game = view.state ? { player: view.player, uci: view.state.uci, evals: [...view.evals] } : null;
+    const game = view.state ? { player: view.player, uci: view.state.uci, evals: [...view.evals], start: view.startFen } : null;
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ settings, game }));
   } catch {
     // Stockage refusé : la partie ne survivra pas à un rechargement.
@@ -981,7 +1028,7 @@ function renderMoves() {
   const state = view.state;
   const moves = state ? state.moves : [];
   const result = resultOf(state);
-  const key = `${moves.join(' ')}|${result}`;
+  const key = `${view.startFen}|${moves.join(' ')}|${result}`;
   if (key === renderedMoves) return;
   renderedMoves = key;
   const box = $('moves');
@@ -997,11 +1044,19 @@ function renderMoves() {
     cell('empty', 'Aucun coup joué.');
     return;
   }
+  // Partie commencée par un coup noir : sa ligne s'ouvre sur « … ».
+  const start = startOf();
+  const offset = start.turn === 'black' ? 1 : 0;
+  if (offset) {
+    cell('num', `${start.number}.`);
+    cell('pad', '…');
+  }
   moves.forEach((move, index) => {
-    if (index % 2 === 0) cell('num', `${index / 2 + 1}.`);
+    const slot = index + offset;
+    if (slot % 2 === 0) cell('num', `${start.number + slot / 2}.`);
     cell(index === moves.length - 1 ? 'mv current' : 'mv', fan(move));
   });
-  if (moves.length % 2 === 1) cell('mv', '');
+  if ((moves.length + offset) % 2 === 1) cell('mv', '');
   if (result) cell('result', result.replace('1/2', '½'));
   box.scrollTop = box.scrollHeight;
 }
@@ -1149,11 +1204,13 @@ async function reset() {
   view.error = null;
   await send(`seed ${randomSeed()}`);
   await send(`book ${settings.book ? 'on' : 'off'}`);
-  return send('new');
+  return send(view.startFen ? `new ${view.startFen}` : 'new');
 }
 
-async function newGame() {
+// Nouvelle partie, depuis la position initiale ou depuis `fen`.
+async function newGame(fen = null) {
   const generation = ++view.generation;
+  view.startFen = fen;
   view.player = settings.side === 'random' ? (Math.random() < 0.5 ? 'white' : 'black') : settings.side;
   view.sideAtStart = settings.side;
   view.orientation = view.player;
@@ -1179,6 +1236,7 @@ async function resume(game) {
   view.sideAtStart = settings.side;
   view.orientation = game.player;
   view.evals = new Map(game.evals || []);
+  view.startFen = game.start || null;
   let state = await reset();
   for (const move of game.uci) state = await send(`play ${move}`);
   if (generation !== view.generation) return;
@@ -1467,9 +1525,14 @@ function pgn() {
     ['Black', view.player === 'black' ? 'Joueur' : prime],
     ['Result', result],
   ];
+  if (view.startFen) tags.push(['SetUp', '1'], ['FEN', view.startFen]);
+  const start = startOf();
+  const offset = start.turn === 'black' ? 1 : 0;
   const tokens = [];
   state.moves.forEach((move, index) => {
-    if (index % 2 === 0) tokens.push(`${index / 2 + 1}.`);
+    const slot = index + offset;
+    if (slot % 2 === 0) tokens.push(`${start.number + slot / 2}.`);
+    else if (index === 0) tokens.push(`${start.number}...`);
     tokens.push(move);
   });
   tokens.push(result);
@@ -1537,6 +1600,28 @@ function bindControls() {
       renderEval();
     });
   }
+  const fenInput = $('fen-input');
+  const fenError = (message) => {
+    $('fen-error').textContent = message || '';
+    $('fen-error').hidden = !message;
+  };
+  const playFen = () => {
+    const fen = fenInput.value.trim().split(/\s+/).join(' ');
+    const problem = fenProblem(fen);
+    fenError(problem && `FEN invalide${NBSP}: ${problem}.`);
+    if (problem) return;
+    newGame(fullFen(fen)).then(() => showTab('game')).catch((error) => {
+      if (error instanceof Cancelled) return;
+      // Position refusée par le moteur : une partie normale à la place.
+      fenError(`Prime refuse cette position${NBSP}: ${error.message}.`);
+      newGame().catch(fail);
+    });
+  };
+  $('fen-play').addEventListener('click', playFen);
+  fenInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') playFen();
+  });
+  fenInput.addEventListener('input', () => fenError(null));
   const soundInput = $('sound');
   soundInput.checked = settings.sound;
   soundInput.addEventListener('change', () => {

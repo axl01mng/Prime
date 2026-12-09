@@ -577,6 +577,9 @@ s'affichent de la même façon sur tous les systèmes.
 - **Garder la partie** : la partie en cours et les réglages survivent à un
   rechargement de la page ; la partie se copie au format PGN, la position au
   format FEN, pour une analyse ailleurs.
+- **Partir d'une position** : un FEN collé dans les réglages lance une
+  partie depuis cette position, avec le camp choisi ; le PGN copié la donne
+  (balises  et ).
 
 Prime calcule dans un fil à part (« worker ») : la page reste fluide pendant
 qu'il cherche. Compilé avec les instructions SIMD de WebAssembly, il y
