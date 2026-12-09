@@ -579,6 +579,10 @@ s'affichent de la même façon sur tous les systèmes.
 - **Garder la partie** : la partie en cours et les réglages survivent à un
   rechargement de la page ; la partie se copie au format PGN, la position au
   format FEN, pour une analyse ailleurs.
+- **Revoir la partie** : un clic sur un coup de la liste, les boutons sous
+  elle ou les touches ←, →, Origine et Fin montrent une position passée,
+  avec l'évaluation qu'en avait Prime, sans rien reprendre ; Fin, ou un clic
+  sur l'échiquier, ramène à la position actuelle.
 - **Partir d'une position** : un FEN collé dans les réglages lance une
   partie depuis cette position, avec le camp choisi ; le PGN copié la donne
   (balises `SetUp` et `FEN`).

@@ -223,6 +223,13 @@
   .moves > :nth-child(6n+1), .moves > :nth-child(6n+2), .moves > :nth-child(6n+3) { background: var(--row); }
   .moves .num { padding-left: 16px; color: var(--muted); }
   .moves .pad { color: var(--muted); }
+  .moves .mv[data-ply] { cursor: pointer; }
+  .moves .mv[data-ply]:hover { color: #fff; text-decoration: underline; text-underline-offset: 3px; }
+  .nav { display: grid; grid-template-columns: auto auto 1fr auto auto; align-items: center; gap: 6px; padding: 8px 16px; border-top: 1px solid var(--line); }
+  .nav .btn { padding: 6px 10px; }
+  .nav .btn svg { width: 16px; height: 16px; }
+  .review { overflow: hidden; color: var(--muted); font-size: .8rem; font-weight: 650; text-align: center; white-space: nowrap; text-overflow: ellipsis; }
+  .play.reviewing .board-wrap { box-shadow: 0 0 0 3px rgba(248, 232, 84, .55), 0 6px 18px rgba(0, 0, 0, .35); }
   .moves .mv { font-weight: 650; }
   .moves .mv.current { border-radius: 4px; background: var(--button-hover); color: #fff; font-weight: 800; }
   .moves .empty, .moves .result { grid-column: 1 / -1; padding: 12px; color: var(--muted); text-align: center; }
@@ -347,7 +354,14 @@
           <div class="status" id="status" aria-live="polite">Chargement de Prime…</div>
           <div class="detail" id="detail"></div>
         </div>
-        <div class="moves" id="moves" aria-label="Coups joués"></div>
+        <div class="moves" id="moves" aria-label="Coups joués (un clic revoit la position)"></div>
+        <div class="nav" role="group" aria-label="Revoir la partie">
+          <button class="btn" id="nav-first" type="button" title="Début de la partie (Origine)" aria-label="Début de la partie"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5v14"/><path d="m18 6-6 6 6 6"/></svg></button>
+          <button class="btn" id="nav-prev" type="button" title="Coup précédent (←)" aria-label="Coup précédent"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button>
+          <span class="review" id="review" aria-live="polite"></span>
+          <button class="btn" id="nav-next" type="button" title="Coup suivant (→)" aria-label="Coup suivant"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
+          <button class="btn" id="nav-last" type="button" title="Position actuelle (Fin)" aria-label="Position actuelle"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 6 6-6 6"/><path d="M18 5v14"/></svg></button>
+        </div>
         <div class="copy">
           <button class="btn small" id="copy-pgn" type="button" title="Copier les coups de la partie, au format PGN">Copier PGN</button>
           <button class="btn small" id="copy-fen" type="button" title="Copier la position actuelle, au format FEN">Copier FEN</button>
@@ -561,6 +575,7 @@ const view = {
   evals: new Map(),  // évaluations de Prime à ses coups, du point de vue des blancs, par nombre de demi-coups joués
   startFen: null,    // position de départ de la partie, si ce n'est pas la position initiale
   marks: new Map(),  // flèches (« e2e4 ») et cercles (« e4 ») tracés au clic droit, avec leur couleur
+  cursor: null,      // en revoyant la partie : nombre de demi-coups de la position montrée ; null : la position actuelle
   optimistic: null,  // position affichée en attendant la réponse au coup du joueur
   optimisticMove: null,
   fatal: null,       // le moteur n'a pas pu démarrer
@@ -705,7 +720,17 @@ function parseBoard(fen) {
 }
 
 function currentPieces() {
-  return view.optimistic || parseBoard(view.state ? view.state.fen : START_FEN);
+  if (view.optimistic) return view.optimistic;
+  if (view.cursor !== null && view.state) return piecesAt(view.cursor);
+  return parseBoard(view.state ? view.state.fen : START_FEN);
+}
+
+// La position après les `ply` premiers demi-coups de la partie, rejoués
+// depuis sa position de départ.
+function piecesAt(ply) {
+  let pieces = parseBoard(view.startFen || START_FEN);
+  for (const move of view.state.uci.slice(0, ply)) pieces = applyLocal(pieces, move);
+  return pieces;
 }
 
 // La position après `uci`, pour l'afficher sans attendre le moteur.
@@ -741,7 +766,8 @@ function targetsOf(from) {
 function canMove() {
   const state = view.state;
   return Boolean(state) && state.status === 'playing' && state.turn === view.player
-    && !view.thinking && !view.optimistic && !view.fatal && !view.engine.broken && $('promotion').hidden;
+    && !view.thinking && !view.optimistic && !view.fatal && !view.engine.broken && $('promotion').hidden
+    && view.cursor === null;
 }
 
 // ——— Affichage ———
@@ -794,6 +820,7 @@ function pieceSvg(piece) {
 function render() {
   renderBoard();
   renderMarks();
+  renderReview();
   renderCards();
   renderEval();
   renderStatus();
@@ -805,10 +832,11 @@ function renderBoard() {
   const state = view.state;
   const pieces = currentPieces();
   const moves = state ? state.uci : [];
-  const last = view.optimisticMove || moves[moves.length - 1];
+  const reviewing = view.cursor !== null;
+  const last = view.optimisticMove || moves[(reviewing ? view.cursor : moves.length) - 1];
   const lastSquares = last ? [last.slice(0, 2), last.slice(2, 4)] : [];
-  const targets = view.selected && state ? targetsOf(view.selected) : [];
-  const check = state && state.check && !view.optimistic ? kingSquare(pieces, state.turn) : null;
+  const targets = view.selected && state && !reviewing ? targetsOf(view.selected) : [];
+  const check = state && state.check && !view.optimistic && !reviewing ? kingSquare(pieces, state.turn) : null;
   for (const [name, square] of squareEls) {
     const piece = pieces[name];
     const key = piece ? piece.color[0] + piece.type : '';
@@ -907,7 +935,8 @@ function onInfo(line) {
 // dernier coup de Prime (point de vue des blancs), ou le résultat.
 function currentEval() {
   const state = view.state;
-  if (!state || state.status !== 'playing') {
+  const reviewing = Boolean(state) && view.cursor !== null;
+  if (!state || (state.status !== 'playing' && !reviewing)) {
     if (state && state.status === 'checkmate') {
       const white = state.turn === 'black';
       return { share: white ? 1 : 0, text: white ? '1-0' : '0-1', label: `mat, ${white ? 'les blancs' : 'les noirs'} gagnent` };
@@ -915,13 +944,13 @@ function currentEval() {
     return state ? { share: 0.5, text: '½-½', label: 'partie nulle' } : { share: 0.5, text: '', label: 'égalité' };
   }
   let score = null;
-  if (view.thinking && view.info && view.info.score) {
+  if (view.thinking && view.info && view.info.score && !reviewing) {
     const [kind, value] = view.info.score;
     score = [kind, other(view.player) === 'white' ? value : -value];
   } else {
     let latest = -1;
     for (const [ply, entry] of view.evals) {
-      if (ply <= state.uci.length && ply > latest) {
+      if (ply <= (reviewing ? view.cursor : state.uci.length) && ply > latest) {
         latest = ply;
         score = entry;
       }
@@ -1039,7 +1068,7 @@ function renderMoves() {
   const state = view.state;
   const moves = state ? state.moves : [];
   const result = resultOf(state);
-  const key = `${view.startFen}|${moves.join(' ')}|${result}`;
+  const key = `${view.startFen}|${moves.join(' ')}|${result}|${view.cursor}`;
   if (key === renderedMoves) return;
   renderedMoves = key;
   const box = $('moves');
@@ -1065,11 +1094,13 @@ function renderMoves() {
   moves.forEach((move, index) => {
     const slot = index + offset;
     if (slot % 2 === 0) cell('num', `${start.number + slot / 2}.`);
-    cell(index === moves.length - 1 ? 'mv current' : 'mv', fan(move));
+    const shown = view.cursor === null ? moves.length : view.cursor;
+    cell(index === shown - 1 ? 'mv current' : 'mv', fan(move)).dataset.ply = index + 1;
   });
   if ((moves.length + offset) % 2 === 1) cell('mv', '');
   if (result) cell('result', result.replace('1/2', '½'));
-  box.scrollTop = box.scrollHeight;
+  if (view.cursor === null) box.scrollTop = box.scrollHeight;
+  else box.querySelector('.current')?.scrollIntoView({ block: 'nearest' });
 }
 
 function hasPlayerMove() {
@@ -1174,6 +1205,32 @@ function moveSound(beforeFen, uci, state) {
   }
 }
 
+// ——— Revoir la partie ———
+
+// Montre la position après `ply` demi-coups ; au-delà du dernier, la
+// position actuelle.
+function goTo(ply) {
+  if (!view.state || view.optimistic) return;
+  const count = view.state.uci.length;
+  const cursor = ply >= count ? null : Math.max(0, ply);
+  if (cursor === view.cursor) return;
+  view.cursor = cursor;
+  view.selected = null;
+  $('promotion').hidden = true;
+  render();
+}
+
+function renderReview() {
+  const count = view.state ? view.state.uci.length : 0;
+  const reviewing = view.cursor !== null;
+  $('play').classList.toggle('reviewing', reviewing);
+  $('review').textContent = reviewing ? `Demi-coup ${view.cursor} sur ${count}` : '';
+  $('nav-first').disabled = !count || view.cursor === 0;
+  $('nav-prev').disabled = !count || view.cursor === 0;
+  $('nav-next').disabled = !reviewing;
+  $('nav-last').disabled = !reviewing;
+}
+
 // ——— Flèches et cercles ———
 
 // Centre d'une case, dans le repère de l'échiquier affiché (8 sur 8).
@@ -1271,6 +1328,7 @@ async function newGame(fen = null) {
   const generation = ++view.generation;
   view.startFen = fen;
   view.marks.clear();
+  view.cursor = null;
   view.player = settings.side === 'random' ? (Math.random() < 0.5 ? 'white' : 'black') : settings.side;
   view.sideAtStart = settings.side;
   view.orientation = view.player;
@@ -1296,6 +1354,7 @@ async function resume(game) {
   view.sideAtStart = settings.side;
   view.orientation = game.player;
   view.marks.clear();
+  view.cursor = null;
   view.evals = new Map(game.evals || []);
   view.startFen = game.start || null;
   let state = await reset();
@@ -1338,7 +1397,7 @@ async function primeMove(generation) {
     }
     view.state = state;
     render();
-    animateMove(state.move);
+    if (view.cursor === null) animateMove(state.move);
     moveSound(before, state.move, state);
     store();
   } catch (error) {
@@ -1409,6 +1468,13 @@ $('promotion').addEventListener('click', (event) => {
 });
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && !$('promotion').hidden) $('promotion').hidden = true;
+  // Flèches, Origine et Fin : revoir la partie (hors des champs de saisie).
+  if (!view.state || event.target.closest('input, textarea') || event.altKey || event.ctrlKey || event.metaKey) return;
+  const shown = view.cursor === null ? view.state.uci.length : view.cursor;
+  const target = { ArrowLeft: shown - 1, ArrowRight: shown + 1, Home: 0, End: Infinity }[event.key];
+  if (target === undefined) return;
+  event.preventDefault();
+  goTo(target);
 });
 
 // Reprend les coups jusqu'au dernier du joueur compris.
@@ -1428,6 +1494,7 @@ async function undo() {
     if (ply > keep) view.evals.delete(ply);
   }
   view.marks.clear();
+  view.cursor = null;
   $('promotion').hidden = true;
   let state;
   if (view.thinking || view.engine.broken) {
@@ -1487,6 +1554,10 @@ board.addEventListener('pointerdown', (event) => {
     return;
   }
   if (event.button === 0) clearMarks();
+  if (event.button === 0 && view.cursor !== null) {
+    goTo(Infinity);
+    return;
+  }
   if (event.button !== 0 || !canMove()) return;
   const square = squareAt(event.clientX, event.clientY);
   if (!square) return;
@@ -1731,6 +1802,14 @@ function bindControls() {
     render();
   });
   $('copy-pgn').addEventListener('click', () => copy(pgn(), $('copy-pgn')));
+  $('nav-first').addEventListener('click', () => goTo(0));
+  $('nav-prev').addEventListener('click', () => goTo((view.cursor === null ? view.state.uci.length : view.cursor) - 1));
+  $('nav-next').addEventListener('click', () => goTo((view.cursor === null ? Infinity : view.cursor) + 1));
+  $('nav-last').addEventListener('click', () => goTo(Infinity));
+  $('moves').addEventListener('click', (event) => {
+    const cell = event.target.closest('.mv[data-ply]');
+    if (cell) goTo(Number(cell.dataset.ply));
+  });
   $('copy-fen').addEventListener('click', () => copy(view.state.fen, $('copy-fen')));
 }
 
