@@ -9,6 +9,8 @@
 //! | `play <coup>` | joue le coup (notation UCI : `e2e4`, `e7e8q`) s'il est légal |
 //! | `undo [<n>]` | reprend les `n` derniers demi-coups (1 par défaut) |
 //! | `go <niveau> <ms>` | Prime joue : un coup du livre, ou celui d'une recherche d'au plus `ms` millisecondes au niveau de force donné (0 à 20) |
+//! | `go <niveau> clock <reste> <incrément>` | de même, avec une pendule : il reste `reste` millisecondes à Prime, qui en gagne `incrément` par coup |
+//! | `analyze <demi-coups> <ms>` | rien : la recherche, à pleine force et pendant `ms` millisecondes, de la position atteinte après ce nombre de demi-coups de la partie |
 //! | `book on`, `book off` | livre d'ouvertures utilisé ou non (oui par défaut) |
 //! | `seed <n>` | graine des tirages au sort (livre, niveaux de force) |
 //! | `state` | rien : l'état de la partie seulement |
@@ -16,7 +18,10 @@
 //!
 //! `about` répond `{"name":"Prime","version":"1.4.0","max_level":20,
 //! "elo":[410,…]}`, la force en points Elo des niveaux 0 à 19
-//! ([`ELO_OF_LEVEL`]). Toute autre commande répond par l'état de la partie :
+//! ([`ELO_OF_LEVEL`]). `analyze` répond `{"ply":12,"best":"g1f3",
+//! "san":"Nf3","depth":14,"score":"cp 31"}`, le meilleur coup et le score
+//! du point de vue du camp au trait. Toute autre commande répond par l'état
+//! de la partie :
 //! `{"fen":"…","turn":"white","status":"playing","check":false,"book":true,
 //! "legal":["e2e4",…],"moves":["e4",…],"uci":["e2e4",…]}`. Le statut vaut
 //! `playing`, `checkmate`, `stalemate`, `repetition` (triple répétition),
@@ -38,13 +43,18 @@ use crate::rng::Rng;
 use crate::san;
 use crate::search::{Limits, Searcher, UciScore};
 use crate::skill::{Skill, ELO_OF_LEVEL, MAX_LEVEL};
+use crate::timeman::{clock_budget, movetime_budget, TimeBudget};
 use crate::types::Color;
 
 /// Taille de la table de transposition, en mégaoctets.
 const HASH_MB: usize = 32;
 
-/// Temps de réflexion maximal de `go`, en millisecondes.
+/// Temps de réflexion maximal de `go` et `analyze`, en millisecondes.
 const MAX_THINK_MS: u64 = 60_000;
+
+/// Temps mis de côté, sur une pendule, pour les échanges avec la page, en
+/// millisecondes.
+const CLOCK_OVERHEAD_MS: u64 = 50;
 
 /// Coup joué par Prime.
 struct Played {
@@ -96,16 +106,12 @@ impl Game {
             "seed" => self.set_seed(args).map(|()| None),
             "state" => Ok(None),
             "about" => return about(),
+            "analyze" => return self.analyze(args).unwrap_or_else(|err| error(&err)),
             _ => Err(format!("unknown command: {name}")),
         };
         match played {
             Ok(played) => self.state(played.as_ref()),
-            Err(err) => {
-                let mut json = String::from("{\"error\":");
-                push_string(&mut json, &err);
-                json.push('}');
-                json
-            }
+            Err(err) => error(&err),
         }
     }
 
@@ -171,13 +177,43 @@ impl Game {
         Ok(())
     }
 
-    /// `go <niveau> <ms>` : le coup de Prime, joué.
+    /// `go <niveau> <ms>` ou `go <niveau> clock <reste> <incrément>` : le
+    /// coup de Prime, joué.
     fn go(&mut self, args: &str, info: &mut dyn FnMut(&str)) -> Result<Played, String> {
-        let usage = || format!("expected: go <level 0-{MAX_LEVEL}> <milliseconds>");
-        let mut args = args.split_whitespace().map(str::parse::<u64>);
-        let (Some(Ok(level)), Some(Ok(millis)), None) = (args.next(), args.next(), args.next())
-        else {
-            return Err(usage());
+        let usage = || {
+            format!(
+                "expected: go <level 0-{MAX_LEVEL}> <milliseconds> \
+                 or go <level 0-{MAX_LEVEL}> clock <milliseconds left> <increment>"
+            )
+        };
+        let number = |word: &str| word.parse::<u64>().map_err(|_| usage());
+        let words: Vec<&str> = args.split_whitespace().collect();
+        let (level, budget) = match words[..] {
+            [level, millis] => {
+                let time = Duration::from_millis(number(millis)?.clamp(1, MAX_THINK_MS));
+                let budget = TimeBudget {
+                    soft: time * 3 / 5,
+                    hard: time,
+                    adaptive: false,
+                };
+                (number(level)?, budget)
+            }
+            [level, "clock", left, increment] => {
+                let budget = clock_budget(
+                    Duration::from_millis(number(left)?),
+                    Duration::from_millis(number(increment)?),
+                    None,
+                    Duration::from_millis(CLOCK_OVERHEAD_MS),
+                );
+                // Jamais plus de MAX_THINK_MS, même avec beaucoup de temps.
+                let most = movetime_budget(Duration::from_millis(MAX_THINK_MS), Duration::ZERO);
+                let most = TimeBudget {
+                    adaptive: true,
+                    ..most
+                };
+                (number(level)?, budget.min(most))
+            }
+            _ => return Err(usage()),
         };
         if level > u64::from(MAX_LEVEL) {
             return Err(usage());
@@ -191,10 +227,10 @@ impl Game {
             }
         }
         let skill = Skill::level(level as u32);
-        let time = Duration::from_millis(millis.clamp(1, MAX_THINK_MS));
         let mut limits = Limits {
-            soft_time: Some(time * 3 / 5),
-            hard_time: Some(time),
+            soft_time: Some(budget.soft),
+            hard_time: Some(budget.hard),
+            adaptive_time: budget.adaptive,
             ..Limits::default()
         };
         skill.restrict(&mut limits);
@@ -207,6 +243,43 @@ impl Game {
             .expect("une partie en cours a un coup légal");
         let search = Some((result.depth, UciScore(result.score).to_string()));
         Ok(self.push_played(mv, false, search))
+    }
+
+    /// `analyze <demi-coups> <ms>` : la recherche de la position atteinte
+    /// après ce nombre de demi-coups de la partie, sans rien jouer.
+    fn analyze(&mut self, args: &str) -> Result<String, String> {
+        let usage = || "expected: analyze <plies> <milliseconds>".to_string();
+        let mut args = args.split_whitespace().map(str::parse::<usize>);
+        let (Some(Ok(ply)), Some(Ok(millis)), None) = (args.next(), args.next(), args.next())
+        else {
+            return Err(usage());
+        };
+        if ply > self.moves.len() {
+            return Err(format!("the game has {} plies", self.moves.len()));
+        }
+        let mut board = self.board.clone();
+        for &mv in self.moves[ply..].iter().rev() {
+            board.unmake_move(mv);
+        }
+        if board.legal_moves().is_empty() {
+            return Err("no legal move to analyze".to_string());
+        }
+        let time = Duration::from_millis((millis as u64).clamp(1, MAX_THINK_MS));
+        let limits = Limits {
+            soft_time: Some(time * 3 / 5),
+            hard_time: Some(time),
+            ..Limits::default()
+        };
+        let result = self.searcher.think(&mut board, &limits, |_| {});
+        let best = result
+            .best_move
+            .expect("une position avec des coups légaux a un meilleur coup");
+        let mut json = format!("{{\"ply\":{ply},\"best\":\"{best}\",\"san\":");
+        push_string(&mut json, &san::format(&board, best));
+        let _ = write!(json, ",\"depth\":{},\"score\":", result.depth);
+        push_string(&mut json, &UciScore(result.score).to_string());
+        json.push('}');
+        Ok(json)
     }
 
     /// Joue `mv` (légal) et le note.
@@ -292,6 +365,14 @@ impl Default for Game {
     fn default() -> Game {
         Game::new()
     }
+}
+
+/// Réponse d'une commande refusée.
+fn error(message: &str) -> String {
+    let mut json = String::from("{\"error\":");
+    push_string(&mut json, message);
+    json.push('}');
+    json
 }
 
 /// Réponse de `about` : la version de Prime et la force de ses niveaux.
@@ -506,13 +587,93 @@ mod tests {
     }
 
     #[test]
+    fn prime_plays_on_a_clock() {
+        let mut game = Game::new();
+        game.command("book off", &mut |_| {});
+        // Presque plus de temps : un coup quand même, aussitôt.
+        let start = std::time::Instant::now();
+        let reply = game.command("go 20 clock 10 0", &mut |_| {});
+        assert!(start.elapsed() < Duration::from_millis(1_000));
+        assert_eq!(field(&reply, "from_book"), "false");
+        assert_eq!(field(&reply, "turn"), "\"black\"");
+        // Une partie en 3 minutes, plus 2 secondes par coup : une vraie
+        // recherche, bien en deçà du reste.
+        let start = std::time::Instant::now();
+        let reply = game.command("go 20 clock 180000 2000", &mut |_| {});
+        assert!(start.elapsed() < Duration::from_millis(20_000));
+        assert!(
+            field(&reply, "depth").parse::<u32>().unwrap() > 1,
+            "{reply}"
+        );
+        assert_eq!(field(&reply, "turn"), "\"white\"");
+    }
+
+    #[test]
+    fn analyze_searches_a_position_of_the_game_without_playing() {
+        let mut game = Game::new();
+        let before = run(
+            &mut game,
+            &[
+                "play e2e4",
+                "play e7e5",
+                "play d1h5",
+                "play b8c6",
+                "play f1c4",
+                "play g8f6",
+            ],
+        );
+        // Après 6 demi-coups, les Blancs matent en un coup.
+        let reply = game.command("analyze 6 2000", &mut |_| {});
+        assert_eq!(field(&reply, "ply"), "6");
+        assert_eq!(field(&reply, "best"), "\"h5f7\"");
+        assert_eq!(field(&reply, "san"), "\"Qxf7#\"");
+        assert_eq!(field(&reply, "score"), "\"mate 1\"");
+        // Avant le dernier coup noir, et depuis le début : un coup du camp
+        // au trait.
+        let reply = game.command("analyze 5 100", &mut |_| {});
+        assert!(
+            Board::from_fen("r1bqkbnr/pppp1ppp/2n5/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR b KQkq - 3 3")
+                .unwrap()
+                .parse_uci_move(field(&reply, "best").trim_matches('"'))
+                .is_some(),
+            "{reply}"
+        );
+        let reply = game.command("analyze 0 100", &mut |_| {});
+        assert!(
+            Board::startpos()
+                .parse_uci_move(field(&reply, "best").trim_matches('"'))
+                .is_some(),
+            "{reply}"
+        );
+        // La partie n'a pas bougé.
+        assert_eq!(game.command("state", &mut |_| {}), before);
+        // Une position sans coup légal, ou au-delà de la partie : refusée.
+        game.command("play h5f7", &mut |_| {});
+        assert_eq!(
+            game.command("analyze 7 100", &mut |_| {}),
+            "{\"error\":\"no legal move to analyze\"}"
+        );
+        assert_eq!(
+            game.command("analyze 8 100", &mut |_| {}),
+            "{\"error\":\"the game has 7 plies\"}"
+        );
+    }
+
+    #[test]
     fn bad_commands_are_refused() {
         let mut game = Game::new();
+        let go = "expected: go <level 0-20> <milliseconds> \
+                  or go <level 0-20> clock <milliseconds left> <increment>";
         for (command, error) in [
             ("castle", "unknown command: castle"),
-            ("go", "expected: go <level 0-20> <milliseconds>"),
-            ("go 21 100", "expected: go <level 0-20> <milliseconds>"),
-            ("go 5 fast", "expected: go <level 0-20> <milliseconds>"),
+            ("go", go),
+            ("go 21 100", go),
+            ("go 5 fast", go),
+            ("go 5 clock 1000", go),
+            ("go 5 clock 1000 -1", go),
+            ("analyze", "expected: analyze <plies> <milliseconds>"),
+            ("analyze 0 x", "expected: analyze <plies> <milliseconds>"),
+            ("analyze 1 100", "the game has 0 plies"),
             ("book maybe", "expected: book on|off"),
             ("seed x", "expected: seed <number>"),
             ("undo all", "expected: undo [<count>]"),
