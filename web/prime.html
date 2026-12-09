@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="light dark">
 <title>Prime · jouer contre le moteur d'échecs</title>
 <meta name="description" content="Joue aux échecs contre Prime, un moteur d'échecs libre écrit en Rust, qui tourne dans ton navigateur.">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 2 2'%3E%3Crect width='2' height='2' fill='%23e6ebef'/%3E%3Cpath d='M0 0h1v1H0zM1 1h1v1H1z' fill='%2387a0b3'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%232b7a57'/%3E%3Cpath d='M30 84H76C80 66 79 44 68 27L63 10L55 22C44 24 30 33 19 48C16 53 18 59 24 60C32 61 38 57 47 54C41 63 32 72 30 84Z' fill='%23fff'/%3E%3C/svg%3E">
 <!--
   Modèle de la page de Prime pour le navigateur. web/build.sh y insère le
   moteur (le module WebAssembly, en base64, à la place de la ligne
@@ -16,36 +16,47 @@
   Le moteur tourne dans un « worker » (voir #worker-source) : une recherche
   ne fige pas la page. Il se pilote par les commandes texte du module play
   (src/play.rs), qui répondent en JSON ; l'interface avec le module
-  WebAssembly est décrite dans src/web.rs.
+  WebAssembly est décrite dans src/web.rs. Les pièces sont dessinées dans la
+  page (SVG, voir PIECES) : elles ne dépendent pas des polices du système.
 -->
 <style>
   :root {
-    --bg: #f2f4f7;
+    --bg: #f3f1ec;
+    --glow: rgba(43, 122, 87, .10);
     --panel: #ffffff;
-    --text: #1b2027;
-    --muted: #5d6671;
-    --line: #dfe3e8;
-    --button: #eef1f4;
-    --button-hover: #e2e7ec;
-    --accent: #2c6bdc;
-    --light: #e6ebef;
-    --dark: #87a0b3;
-    --shadow: 0 10px 30px rgba(20, 30, 45, .16);
-    --piece-font: "Segoe UI Symbol", "Noto Sans Symbols 2", "Noto Sans Symbols", "DejaVu Sans", "Apple Symbols", "Arial Unicode MS", sans-serif;
+    --raised: #f6f5f1;
+    --text: #1c1e1d;
+    --muted: #676c69;
+    --line: #e3e0d8;
+    --button: #f1efea;
+    --button-hover: #e7e4dd;
+    --track: #d5d2c9;
+    --accent: #2b7a57;
+    --accent-text: #ffffff;
+    --accent-soft: rgba(43, 122, 87, .13);
+    --light: #ebe7db;
+    --dark: #7e9b89;
+    --shadow: 0 1px 2px rgba(30, 32, 28, .06), 0 14px 34px rgba(30, 32, 28, .14);
+    --radius: 14px;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #111418;
-      --panel: #1a1e24;
-      --text: #e6e9ed;
-      --muted: #9aa3ad;
-      --line: #2a3038;
-      --button: #242a31;
-      --button-hover: #2d343c;
-      --accent: #5a8ef0;
-      --light: #cdd6de;
-      --dark: #7590a5;
-      --shadow: 0 10px 30px rgba(0, 0, 0, .45);
+      --bg: #101211;
+      --glow: rgba(70, 176, 131, .09);
+      --panel: #181b1a;
+      --raised: #1e2220;
+      --text: #e7eae8;
+      --muted: #9aa29e;
+      --line: #282d2a;
+      --button: #222624;
+      --button-hover: #2b302d;
+      --track: #3a403c;
+      --accent: #46b083;
+      --accent-text: #0b1711;
+      --accent-soft: rgba(70, 176, 131, .16);
+      --light: #d9d6ca;
+      --dark: #6d8b79;
+      --shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 16px 38px rgba(0, 0, 0, .5);
     }
   }
 
@@ -53,64 +64,75 @@
   [hidden] { display: none !important; }
   body {
     margin: 0;
-    background: var(--bg);
+    min-height: 100vh;
+    background: radial-gradient(1100px 420px at 50% -160px, var(--glow), transparent) no-repeat, var(--bg);
     color: var(--text);
     font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
     -webkit-text-size-adjust: 100%;
   }
-  .app { max-width: 1080px; margin: 0 auto; padding: 18px 16px 26px; }
+  .app { max-width: 1100px; margin: 0 auto; padding: 18px 18px 24px; }
 
-  header { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 12px; row-gap: 2px; margin-bottom: 14px; }
-  h1 { margin: 0; font-size: 1.45rem; letter-spacing: -.01em; }
-  .tagline { margin: 0; color: var(--muted); }
+  /* En-tête. */
+  .top { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
+  .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .logo { flex: none; display: grid; place-items: center; width: 42px; height: 42px; border-radius: 12px; background: var(--accent); box-shadow: 0 4px 12px var(--accent-soft); }
+  .logo .piece { width: 32px; height: 32px; filter: none; }
+  .logo .piece.white .b { fill: #fff; stroke: #fff; }
+  .logo .piece.white .d { stroke: var(--accent); }
+  .logo .piece.white .e { fill: var(--accent); }
+  h1 { margin: 0; font-size: 1.35rem; font-weight: 750; letter-spacing: -.02em; line-height: 1.15; }
+  .tagline { margin: 1px 0 0; color: var(--muted); font-size: .9rem; }
+  .source {
+    flex: none;
+    padding: 7px 13px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--panel);
+    color: var(--text);
+    font-size: .85rem;
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .source:hover { background: var(--button-hover); }
+  .source:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 22px; align-items: start; }
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 350px; gap: 24px; }
   .play {
     display: grid;
     gap: 8px;
     width: 100%;
-    max-width: min(640px, calc(100vh - 190px));
-    max-width: min(640px, calc(100svh - 190px));
-    min-width: 260px;
+    max-width: min(640px, calc(100vh - 200px));
+    max-width: min(640px, calc(100svh - 200px));
+    min-width: 280px;
     justify-self: center;
-  }
-  @media (max-width: 860px) {
-    .layout { grid-template-columns: minmax(0, 1fr); }
-    .play { max-width: 640px; min-width: 0; }
+    align-self: start;
   }
 
   /* Joueurs, au-dessus et au-dessous de l'échiquier. */
-  .card { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 2px; }
-  .card .dot { flex: none; width: 13px; height: 13px; border-radius: 50%; border: 1.5px solid var(--muted); }
-  .card .dot.white { background: #fff; }
-  .card .dot.black { background: #1b2027; }
-  .card .who { font-weight: 650; }
-  .card .sub { color: var(--muted); font-size: .88rem; }
-  .card .material { margin-left: auto; display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: .88rem; font-variant-numeric: tabular-nums; }
-  .card .material .won { font-family: var(--piece-font); font-size: 1.15rem; letter-spacing: -.15em; padding-right: .15em; }
-  .card.thinking .who::after {
-    content: "";
-    display: inline-block;
-    width: 7px;
-    height: 7px;
-    margin-left: 8px;
-    border-radius: 50%;
-    background: var(--accent);
-    vertical-align: middle;
-    animation: pulse 1s ease-in-out infinite;
-  }
-  @keyframes pulse { 50% { opacity: .2; } }
+  .card { display: flex; align-items: center; gap: 10px; min-height: 42px; }
+  .avatar { flex: none; display: grid; place-items: center; width: 36px; height: 36px; border: 1px solid var(--line); border-radius: 10px; background: var(--light); }
+  .avatar .piece { width: 28px; height: 28px; }
+  .names { display: flex; flex-direction: column; min-width: 0; line-height: 1.2; }
+  .who { font-weight: 700; }
+  .sub { color: var(--muted); font-size: .82rem; font-variant-numeric: tabular-nums; }
+  .sub:empty { display: none; }
+  .material { margin-left: auto; display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: .85rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .material .won { display: flex; padding: 2px 6px; border-radius: 7px; background: var(--light); }
+  .material .won .piece { width: 20px; height: 20px; margin-left: -7px; filter: none; }
+  .material .won .piece:first-child { margin-left: 0; }
+  .card.thinking .avatar { border-color: var(--accent); animation: ring 1.2s ease-in-out infinite; }
+  .card.thinking .who::after { content: "réfléchit…"; margin-left: 8px; color: var(--accent); font-size: .82rem; font-weight: 650; }
+  @keyframes ring { 50% { box-shadow: 0 0 0 4px var(--accent-soft); } }
 
   /* Échiquier. */
-  .board-wrap { position: relative; }
+  .board-wrap { position: relative; border-radius: 10px; box-shadow: var(--shadow); }
   .board {
     display: grid;
     grid-template-columns: repeat(8, 1fr);
     width: 100%;
     aspect-ratio: 1;
-    border-radius: 6px;
+    border-radius: 10px;
     overflow: hidden;
-    box-shadow: var(--shadow);
     container-type: inline-size;
     touch-action: none;
     user-select: none;
@@ -137,53 +159,68 @@
   .sq:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px; z-index: 4; }
   .sq::before, .sq::after { content: ""; position: absolute; pointer-events: none; }
   .sq::before { inset: 0; }
-  .sq.last::before { background: rgba(255, 204, 51, .45); }
-  .sq.selected::before { background: rgba(58, 120, 240, .42); }
-  .sq.check::before { background: radial-gradient(circle, rgba(232, 40, 40, .95) 0%, rgba(232, 40, 40, .55) 38%, rgba(232, 40, 40, 0) 72%); }
-  .sq.target::after { z-index: 2; width: 30%; height: 30%; border-radius: 50%; background: rgba(20, 30, 48, .26); }
-  .sq.target.capture::after { width: 100%; height: 100%; border-radius: 0; background: radial-gradient(circle, transparent 0 64%, rgba(20, 30, 48, .3) 65%); }
-  .sq.target.drop::after, .sq.target.capture.drop::after { width: 100%; height: 100%; border-radius: 0; background: rgba(255, 255, 255, .25); box-shadow: inset 0 0 0 4px rgba(255, 255, 255, .7); }
+  .sq.last::before { background: rgba(244, 196, 64, .42); }
+  .sq.selected::before { background: rgba(244, 196, 64, .72); }
+  .sq.check::before { background: radial-gradient(circle, rgba(226, 46, 46, .95) 0%, rgba(226, 46, 46, .55) 40%, rgba(226, 46, 46, 0) 72%); }
+  .sq.target::after { z-index: 2; width: 28%; height: 28%; border-radius: 50%; background: rgba(18, 32, 24, .26); }
+  .sq.target.capture::after { width: 100%; height: 100%; border-radius: 0; background: radial-gradient(circle, transparent 0 63%, rgba(18, 32, 24, .28) 64%); }
+  .sq.target.drop::after, .sq.target.capture.drop::after { width: 100%; height: 100%; border-radius: 0; background: rgba(255, 255, 255, .22); box-shadow: inset 0 0 0 4px rgba(255, 255, 255, .75); }
   .sq.target { cursor: pointer; }
   @media (hover: hover) {
-    .sq.target:hover::after { width: 100%; height: 100%; border-radius: 0; background: rgba(20, 30, 48, .18); }
+    .sq.target:hover::after { width: 100%; height: 100%; border-radius: 0; background: rgba(18, 32, 24, .16); }
   }
-  .coord { position: absolute; z-index: 1; color: var(--ink); font: 650 2.3cqw/1 system-ui, sans-serif; pointer-events: none; }
-  .coord.file { right: .5cqw; bottom: .4cqw; }
-  .coord.rank { left: .5cqw; top: .5cqw; }
+  .coord { position: absolute; z-index: 1; color: var(--ink); font: 700 2.3cqw/1 system-ui, sans-serif; pointer-events: none; }
+  .coord.file { right: .6cqw; bottom: .5cqw; }
+  .coord.rank { left: .6cqw; top: .6cqw; }
 
-  .piece {
-    position: relative;
-    z-index: 1;
-    font-family: var(--piece-font);
-    font-size: min(8vw, 58px);
-    font-size: 11.4cqw;
-    line-height: 1;
-    pointer-events: none;
-  }
-  .piece.white { color: #fdfdfd; -webkit-text-stroke: .05em #20242a; paint-order: stroke fill; }
-  .piece.black { color: #191c21; }
+  /* Pièces : SVG dans un carré de 100 sur 100. */
+  .piece { position: relative; z-index: 1; display: block; width: 98%; height: 98%; overflow: visible; pointer-events: none; filter: drop-shadow(0 1.5px 1px rgba(0, 0, 0, .22)); }
+  .piece .b { stroke-width: 3; stroke-linejoin: round; }
+  .piece .d { fill: none; stroke-width: 3; stroke-linecap: round; }
+  .piece.white .b { fill: #fbfaf6; stroke: #25282b; }
+  .piece.white .d { stroke: #25282b; }
+  .piece.white .e { fill: #25282b; }
+  .piece.black .b { fill: #2d3034; stroke: #141618; }
+  .piece.black .d { stroke: #dcdad3; }
+  .piece.black .e { fill: #dcdad3; }
   .piece.moving { z-index: 3; }
   .piece.lifted { opacity: .25; }
-  .ghost { position: fixed; left: 0; top: 0; z-index: 100; font-size: 54px; filter: drop-shadow(0 6px 8px rgba(0, 0, 0, .3)); }
+  .ghost { position: fixed; left: 0; top: 0; z-index: 100; width: 60px; height: 60px; filter: drop-shadow(0 8px 10px rgba(0, 0, 0, .3)); }
 
-  .overlay { position: absolute; inset: 0; display: grid; place-items: center; padding: 24px; border-radius: 6px; background: rgba(15, 20, 28, .42); }
-  .overlay-card { max-width: 360px; padding: 16px 20px; border-radius: 12px; background: var(--panel); box-shadow: var(--shadow); text-align: center; }
-  .promotion-card p { margin: 0 0 10px; font-weight: 650; }
+  .overlay { position: absolute; inset: 0; z-index: 5; display: grid; place-items: center; padding: 24px; border-radius: 10px; background: rgba(12, 16, 14, .45); -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px); }
+  .overlay-card { max-width: 360px; padding: 18px 22px; border-radius: var(--radius); background: var(--panel); box-shadow: var(--shadow); font-weight: 600; text-align: center; }
+  .promotion-card p { margin: 0 0 12px; }
   .choices { display: flex; gap: 8px; }
-  .choices button { width: 62px; height: 62px; border: 1px solid var(--line); border-radius: 10px; background: var(--light); cursor: pointer; }
+  .choices button { display: grid; place-items: center; width: 64px; height: 64px; padding: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--light); cursor: pointer; }
   .choices button:hover { background: var(--dark); }
-  .choices .piece { font-size: 44px; }
+  .choices button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .choices .piece { width: 52px; height: 52px; }
 
   /* Panneau. */
-  .panel { display: grid; gap: 14px; padding: 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); }
-  .status { font-size: 1.12rem; font-weight: 650; line-height: 1.3; }
-  .detail { min-height: 1.35em; margin-top: 3px; color: var(--muted); font-size: .88rem; font-variant-numeric: tabular-nums; }
-  .actions { display: grid; grid-template-columns: 1.5fr 1fr 1fr; gap: 8px; }
+  .panel { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .box { padding: 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); box-shadow: 0 1px 2px rgba(0, 0, 0, .04); }
+  .box h2 { margin: 0; color: var(--muted); font-size: .74rem; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
+  .status-box { position: relative; overflow: hidden; }
+  .status-box.busy::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 3px;
+    background: linear-gradient(90deg, transparent, var(--accent), transparent) no-repeat;
+    background-size: 50% 100%;
+    animation: sweep 1.4s linear infinite;
+  }
+  @keyframes sweep { from { background-position: -100% 0; } to { background-position: 200% 0; } }
+  .status { font-size: 1.14rem; font-weight: 700; line-height: 1.3; }
+  .detail { min-height: 1.35em; margin-top: 3px; color: var(--muted); font-size: .87rem; font-variant-numeric: tabular-nums; }
+  .actions { display: grid; grid-template-columns: 1.45fr 1fr 1fr; gap: 8px; margin-top: 14px; }
   .btn {
     padding: 9px 8px;
     white-space: nowrap;
     border: 1px solid var(--line);
-    border-radius: 9px;
+    border-radius: 10px;
     background: var(--button);
     color: var(--text);
     font: inherit;
@@ -193,61 +230,89 @@
   }
   .btn:hover:not(:disabled) { background: var(--button-hover); }
   .btn:disabled { opacity: .45; cursor: default; }
-  .btn.primary { border-color: var(--accent); background: var(--accent); color: #fff; }
+  .btn.primary { border-color: var(--accent); background: var(--accent); color: var(--accent-text); }
   .btn.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
-  .btn:focus-visible, .segmented input:focus-visible + label, input[type=range]:focus-visible, input[type=checkbox]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .btn.small { padding: 4px 9px; border-radius: 8px; font-size: .78rem; }
+  .btn:focus-visible, .segmented input:focus-visible + label, input[type=range]:focus-visible, .switch input:focus-visible + .knob { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-  .settings { display: grid; gap: 12px; padding-top: 14px; border-top: 1px solid var(--line); }
-  .setting { display: grid; gap: 6px; }
-  .setting .label { display: flex; justify-content: space-between; gap: 8px; color: var(--muted); font-size: .78rem; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; }
-  .setting .label output { color: var(--text); letter-spacing: 0; text-transform: none; font-size: .86rem; font-variant-numeric: tabular-nums; }
-  .hint { margin: 0; color: var(--muted); font-size: .8rem; }
-  .segmented { position: relative; display: grid; grid-auto-columns: 1fr; grid-auto-flow: column; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 9px; background: var(--button); }
-  .segmented input { position: absolute; opacity: 0; pointer-events: none; }
-  .segmented label { padding: 5px 4px; border-radius: 7px; font-size: .86rem; font-weight: 600; text-align: center; white-space: nowrap; cursor: pointer; }
-  .segmented input:checked + label { background: var(--panel); box-shadow: 0 1px 3px rgba(0, 0, 0, .14); }
-  input[type=range] { width: 100%; margin: 2px 0; accent-color: var(--accent); }
-  .toggle { display: flex; align-items: center; gap: 8px; font-size: .92rem; cursor: pointer; }
-  .toggle input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
-
+  .moves-box { display: flex; flex-direction: column; flex: 1 1 0; min-height: 200px; }
+  .box-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+  .copy { display: flex; gap: 6px; }
   .moves {
     display: grid;
-    grid-template-columns: 2.6em 1fr 1fr;
+    grid-template-columns: 2.8em 1fr 1fr;
     align-content: start;
-    max-height: 230px;
-    min-height: 64px;
+    flex: 1 1 0;
+    min-height: 0;
     overflow-y: auto;
-    padding: 4px 0;
     border: 1px solid var(--line);
-    border-radius: 9px;
+    border-radius: 10px;
     font-variant-numeric: tabular-nums;
   }
-  .moves .num { padding: 2px 0 2px 10px; color: var(--muted); }
-  .moves .mv { padding: 2px 8px; border-radius: 5px; }
-  .moves .mv.current { background: rgba(58, 120, 240, .16); font-weight: 650; }
-  .moves .empty, .moves .result { grid-column: 1 / -1; padding: 6px 10px; color: var(--muted); text-align: center; }
-  .moves .result { color: var(--text); font-weight: 650; }
-  .export { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .export .btn { padding: 7px 8px; font-size: .82rem; }
+  .moves > div { padding: 4px 8px; }
+  .moves > :nth-child(6n+4), .moves > :nth-child(6n+5), .moves > :nth-child(6n+6) { background: var(--raised); }
+  .moves .num { padding-left: 12px; color: var(--muted); }
+  .moves .mv.current { color: var(--accent); font-weight: 750; }
+  .moves .empty, .moves .result { grid-column: 1 / -1; padding: 10px; color: var(--muted); text-align: center; }
+  .moves .result { color: var(--text); font-weight: 700; }
 
-  footer { margin-top: 22px; color: var(--muted); font-size: .82rem; text-align: center; }
-  footer a { color: inherit; }
+  .settings { display: grid; gap: 14px; }
+  .setting { display: grid; gap: 6px; }
+  .setting .label { display: flex; justify-content: space-between; gap: 8px; font-size: .86rem; font-weight: 600; }
+  .setting .label output { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .hint { margin: 0; color: var(--muted); font-size: .8rem; }
+  .segmented { position: relative; display: grid; grid-auto-columns: 1fr; grid-auto-flow: column; gap: 3px; padding: 3px; border-radius: 10px; background: var(--button); }
+  .segmented input { position: absolute; opacity: 0; pointer-events: none; }
+  .segmented label { padding: 6px 4px; border-radius: 8px; color: var(--muted); font-size: .85rem; font-weight: 600; text-align: center; white-space: nowrap; cursor: pointer; }
+  .segmented input:checked + label { background: var(--panel); color: var(--text); box-shadow: 0 1px 3px rgba(0, 0, 0, .16); }
+  input[type=range] { width: 100%; margin: 2px 0; accent-color: var(--accent); }
+  .switch { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: .86rem; font-weight: 600; cursor: pointer; }
+  .switch input { position: absolute; opacity: 0; pointer-events: none; }
+  .knob { position: relative; flex: none; width: 40px; height: 24px; border-radius: 999px; background: var(--track); transition: background .15s; }
+  .knob::after { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .3); transition: transform .15s; }
+  .switch input:checked + .knob { background: var(--accent); }
+  .switch input:checked + .knob::after { transform: translateX(16px); }
 
+  footer { margin-top: 22px; color: var(--muted); font-size: .8rem; text-align: center; }
+
+  @media (max-width: 900px) {
+    .layout { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+    .play { max-width: 640px; min-width: 0; }
+    .panel { width: 100%; max-width: 640px; justify-self: center; }
+    .moves-box { flex: none; min-height: 0; }
+    .moves { flex: none; min-height: 90px; max-height: 240px; }
+  }
+  @media (max-width: 520px) {
+    .app { padding: 12px 10px 20px; }
+    .top { margin-bottom: 10px; }
+    .logo { width: 36px; height: 36px; border-radius: 10px; }
+    .logo .piece { width: 27px; height: 27px; }
+    h1 { font-size: 1.2rem; }
+    .tagline { font-size: .8rem; }
+    .source { padding: 6px 10px; font-size: .8rem; }
+  }
   @media (prefers-reduced-motion: reduce) {
-    .card.thinking .who::after { animation: none; }
+    .card.thinking .avatar, .status-box.busy::before { animation: none; }
+    .knob, .knob::after { transition: none; }
   }
 </style>
 </head>
 <body>
 <div class="app">
-  <header>
-    <h1>Prime</h1>
-    <p class="tagline">Joue aux échecs contre un moteur qui calcule dans ton navigateur.</p>
+  <header class="top">
+    <div class="brand">
+      <span class="logo" id="logo" aria-hidden="true"></span>
+      <div>
+        <h1>Prime</h1>
+        <p class="tagline">Joue aux échecs contre un moteur qui calcule dans ton navigateur.</p>
+      </div>
+    </div>
+    <a class="source" href="https://github.com/axl01mng/Prime">Code source</a>
   </header>
 
   <main class="layout">
     <section class="play" aria-label="Partie">
-      <div class="card" id="card-top"><span class="dot"></span><span class="who"></span><span class="sub"></span><span class="material"></span></div>
+      <div class="card" id="card-top"><span class="avatar"></span><span class="names"><span class="who"></span><span class="sub"></span></span><span class="material"></span></div>
       <div class="board-wrap">
         <div class="board" id="board" role="group" aria-label="Échiquier"></div>
         <div class="overlay" id="overlay"><div class="overlay-card" id="overlay-text">Chargement de Prime…</div></div>
@@ -258,22 +323,33 @@
           </div>
         </div>
       </div>
-      <div class="card" id="card-bottom"><span class="dot"></span><span class="who"></span><span class="sub"></span><span class="material"></span></div>
+      <div class="card" id="card-bottom"><span class="avatar"></span><span class="names"><span class="who"></span><span class="sub"></span></span><span class="material"></span></div>
     </section>
 
     <aside class="panel">
-      <div>
+      <section class="box status-box" id="status-box">
         <div class="status" id="status" aria-live="polite">Chargement de Prime…</div>
         <div class="detail" id="detail"></div>
-      </div>
+        <div class="actions">
+          <button class="btn primary" id="new" type="button">Nouvelle partie</button>
+          <button class="btn" id="undo" type="button" title="Reprendre ton dernier coup">Reprendre</button>
+          <button class="btn" id="flip" type="button" title="Retourner l'échiquier">Retourner</button>
+        </div>
+      </section>
 
-      <div class="actions">
-        <button class="btn primary" id="new" type="button">Nouvelle partie</button>
-        <button class="btn" id="undo" type="button" title="Reprendre ton dernier coup">Reprendre</button>
-        <button class="btn" id="flip" type="button" title="Retourner l'échiquier">Retourner</button>
-      </div>
+      <section class="box moves-box" aria-labelledby="moves-title">
+        <div class="box-head">
+          <h2 id="moves-title">Coups</h2>
+          <div class="copy">
+            <button class="btn small" id="copy-pgn" type="button" title="Copier les coups de la partie, au format PGN">Copier PGN</button>
+            <button class="btn small" id="copy-fen" type="button" title="Copier la position actuelle, au format FEN">Copier FEN</button>
+          </div>
+        </div>
+        <div class="moves" id="moves" aria-label="Coups joués"></div>
+      </section>
 
-      <div class="settings">
+      <section class="box settings" aria-labelledby="settings-title">
+        <h2 id="settings-title">Réglages</h2>
         <div class="setting">
           <div class="label"><span>Tu joues</span></div>
           <div class="segmented" role="radiogroup" aria-label="Tu joues">
@@ -297,22 +373,14 @@
             <input type="radio" name="time" id="time-10000" value="10000"><label for="time-10000">10 s</label>
           </div>
         </div>
-        <label class="toggle"><input type="checkbox" id="book"> Livre d'ouvertures</label>
-      </div>
-
-      <div class="moves" id="moves" aria-label="Coups joués"></div>
-
-      <div class="export">
-        <button class="btn" id="copy-pgn" type="button" title="Les coups de la partie, au format PGN">Copier la partie</button>
-        <button class="btn" id="copy-fen" type="button" title="La position actuelle, au format FEN">Copier la position</button>
-      </div>
+        <label class="switch"><span>Livre d'ouvertures</span><input type="checkbox" id="book"><span class="knob" aria-hidden="true"></span></label>
+      </section>
     </aside>
   </main>
 
   <footer>
     Prime <span id="version"></span> · moteur d'échecs libre (GPLv3) écrit en Rust ·
-    il calcule dans ton navigateur (WebAssembly), sans serveur ·
-    <a href="https://github.com/axl01mng/Prime">code source</a>
+    il calcule dans ton navigateur (WebAssembly) : rien n'est envoyé nulle part
   </footer>
 </div>
 
@@ -369,7 +437,45 @@ const FILES = 'abcdefgh';
 const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 // Sélecteur de variante : le glyphe texte, pas l'émoji.
 const TEXT = '︎';
-const GLYPHS = { k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟' };
+// Les pièces, dessinées dans un carré de 100 sur 100 : contours (.b),
+// traits intérieurs (.d) et points pleins (.e), colorés par la feuille de
+// style selon le camp.
+const PIECES = {
+  p: '<path class="b" d="M41 55C41 64 35 71 32 79H68C65 71 59 64 59 55Z"/>'
+    + '<rect class="b" x="37" y="49" width="26" height="7" rx="3.5"/>'
+    + '<circle class="b" cx="50" cy="37" r="11.5"/>'
+    + '<rect class="b" x="25" y="78" width="50" height="10" rx="4"/>',
+  n: '<path class="b" d="M33 79H74C78 63 77 43 67 27L62 11L55 22C44 24 31 33 21 47C18 52 20 57 25 58C32 59 38 55 46 52C41 60 34 68 33 79Z"/>'
+    + '<path class="d" d="M63 29C70 43 71 60 67 75"/>'
+    + '<circle class="e" cx="45" cy="35" r="3"/>'
+    + '<circle class="e" cx="26" cy="51" r="1.8"/>'
+    + '<rect class="b" x="24" y="78" width="52" height="10" rx="4"/>',
+  b: '<circle class="b" cx="50" cy="13" r="5.5"/>'
+    + '<path class="b" d="M37 79C39 71 43 66 43 61H57C57 66 61 71 63 79Z"/>'
+    + '<path class="b" d="M50 18C63 27 68 41 61 56H39C32 41 37 27 50 18Z"/>'
+    + '<path class="d" d="M56 30L46 42"/>'
+    + '<rect class="b" x="36" y="55" width="28" height="7" rx="3.5"/>'
+    + '<rect class="b" x="24" y="78" width="52" height="10" rx="4"/>',
+  r: '<path class="b" d="M34 70L37 40H63L66 70Z"/>'
+    + '<path class="b" d="M28 36V17H38V24H45V17H55V24H62V17H72V36Z"/>'
+    + '<rect class="b" x="31" y="35" width="38" height="7" rx="3"/>'
+    + '<rect class="b" x="28" y="69" width="44" height="10" rx="3"/>'
+    + '<rect class="b" x="22" y="78" width="56" height="10" rx="4"/>',
+  q: '<path class="b" d="M31 60L22 31L36 45L38 24L46 43L50 19L54 43L62 24L64 45L78 31L69 60Z"/>'
+    + '<circle class="b" cx="22" cy="29" r="4.5"/><circle class="b" cx="38" cy="22" r="4.5"/>'
+    + '<circle class="b" cx="50" cy="17" r="4.5"/><circle class="b" cx="62" cy="22" r="4.5"/>'
+    + '<circle class="b" cx="78" cy="29" r="4.5"/>'
+    + '<path class="b" d="M33 66C33 72 30 76 28 79H72C70 76 67 72 67 66Z"/>'
+    + '<rect class="b" x="29" y="59" width="42" height="8" rx="4"/>'
+    + '<rect class="b" x="22" y="78" width="56" height="10" rx="4"/>',
+  k: '<path class="b" d="M46.5 7H53.5V13H59.5V20H53.5V28H46.5V20H40.5V13H46.5Z"/>'
+    + '<path class="b" d="M44 27H56L55 42H45Z"/>'
+    + '<path class="b" d="M31 60C21 49 23 33 36 33C43 33 47 38 50 45C53 38 57 33 64 33C77 33 79 49 69 60Z"/>'
+    + '<path class="d" d="M50 47V58"/>'
+    + '<path class="b" d="M33 66C33 72 30 76 28 79H72C70 76 67 72 67 66Z"/>'
+    + '<rect class="b" x="29" y="59" width="42" height="8" rx="4"/>'
+    + '<rect class="b" x="22" y="78" width="56" height="10" rx="4"/>',
+};
 const NAMES = { k: 'roi', q: 'dame', r: 'tour', b: 'fou', n: 'cavalier', p: 'pion' };
 const FEMININE = 'qr';
 const VALUES = { q: 9, r: 5, b: 3, n: 3, p: 1 };
@@ -619,12 +725,17 @@ function coordinate(kind, text) {
   return span;
 }
 
-function pieceSpan(piece) {
-  const span = document.createElement('span');
-  span.className = `piece ${piece.color}`;
-  span.setAttribute('aria-hidden', 'true');
-  span.textContent = GLYPHS[piece.type] + TEXT;
-  return span;
+const pieceModels = new Map();
+
+// Une pièce à afficher (élément SVG), copiée d'un modèle par camp et type.
+function pieceSvg(piece) {
+  const key = piece.color + piece.type;
+  if (!pieceModels.has(key)) {
+    const holder = document.createElement('div');
+    holder.innerHTML = `<svg class="piece ${piece.color}" viewBox="0 0 100 100" aria-hidden="true" focusable="false">${PIECES[piece.type]}</svg>`;
+    pieceModels.set(key, holder.firstChild);
+  }
+  return pieceModels.get(key).cloneNode(true);
 }
 
 function render() {
@@ -649,7 +760,7 @@ function renderBoard() {
     if (square.dataset.piece !== key) {
       square.dataset.piece = key;
       square.querySelector('.piece')?.remove();
-      if (piece) square.prepend(pieceSpan(piece));
+      if (piece) square.prepend(pieceSvg(piece));
     }
     const target = targets.includes(name);
     square.classList.toggle('last', lastSquares.includes(name));
@@ -674,30 +785,32 @@ function renderCards() {
 
 function fillCard(card, color) {
   const prime = color !== view.player;
-  card.querySelector('.dot').className = `dot ${color}`;
+  // Le roi du camp, à côté du nom.
+  const avatar = card.querySelector('.avatar');
+  if (avatar.dataset.color !== color) {
+    avatar.dataset.color = color;
+    avatar.replaceChildren(pieceSvg({ color, type: 'k' }));
+  }
   card.querySelector('.who').textContent = prime ? 'Prime' : 'Toi';
   card.querySelector('.sub').textContent = prime ? levelText(settings.level) : '';
   card.classList.toggle('thinking', prime && view.thinking);
-  // Avance matérielle : les pièces gagnées, et l'écart en points.
+  // Avance matérielle : les pièces gagnées (de la couleur adverse), et
+  // l'écart en points.
   const count = { white: {}, black: {} };
   for (const piece of Object.values(currentPieces())) {
     count[piece.color][piece.type] = (count[piece.color][piece.type] || 0) + 1;
   }
-  let won = '';
+  const won = document.createElement('span');
+  won.className = 'won';
   let points = 0;
   for (const type of 'qrbnp') {
     const diff = (count[color][type] || 0) - (count[other(color)][type] || 0);
-    if (diff > 0) won += (GLYPHS[type] + TEXT).repeat(diff);
+    for (let index = 0; index < diff; index++) won.append(pieceSvg({ color: other(color), type }));
     points += diff * VALUES[type];
   }
   const material = card.querySelector('.material');
   material.textContent = '';
-  if (won) {
-    const span = document.createElement('span');
-    span.className = 'won';
-    span.textContent = won;
-    material.append(span);
-  }
+  if (won.childElementCount) material.append(won);
   if (points > 0) material.append(`+${points}`);
 }
 
@@ -769,6 +882,7 @@ function renderStatus() {
     detail = lastPrimeText(true);
   }
   $('status').textContent = status;
+  $('status-box').classList.toggle('busy', Boolean(state) && view.thinking && !view.fatal && !view.error);
   $('detail').textContent = detail;
 }
 
@@ -1008,7 +1122,7 @@ function askPromotion(move) {
     const button = document.createElement('button');
     button.type = 'button';
     button.setAttribute('aria-label', NAMES[type]);
-    button.append(pieceSpan({ color: view.player, type }));
+    button.append(pieceSvg({ color: view.player, type }));
     button.addEventListener('click', () => {
       $('promotion').hidden = true;
       playMove(move + type, true);
@@ -1112,9 +1226,11 @@ board.addEventListener('pointermove', (event) => {
   if (!press.ghost) {
     if (Math.hypot(event.clientX - press.x, event.clientY - press.y) < 5) return;
     const piece = currentPieces()[press.square];
-    const ghost = pieceSpan(piece);
+    const ghost = pieceSvg(piece);
     ghost.classList.add('ghost');
-    ghost.style.fontSize = `${(board.getBoundingClientRect().width / 8) * 0.85}px`;
+    const size = `${(board.getBoundingClientRect().width / 8) * 1.05}px`;
+    ghost.style.width = size;
+    ghost.style.height = size;
     document.body.append(ghost);
     press.ghost = ghost;
     squareEls.get(press.square).querySelector('.piece')?.classList.add('lifted');
@@ -1277,6 +1393,7 @@ function wasmBytes() {
 }
 
 async function start() {
+  $('logo').append(pieceSvg({ color: 'white', type: 'n' }));
   loadStorage();
   bindControls();
   buildBoard();

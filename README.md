@@ -450,6 +450,10 @@ propre version précédente ne se retrouve qu'en partie contre un autre moteur.
   sur un avantage d'un pion ou plus pour les blancs ; Prime ne les joue plus
   avec les noirs, soit neuf variantes réservées aux blancs au lieu de quatre
   (voir [Livre d'ouvertures](#livre-douvertures)).
+- **Page refaite** : la page pour jouer dans le navigateur a une nouvelle
+  présentation, et ses pièces sont dessinées dans la page (SVG) au lieu
+  d'être des caractères Unicode : elles ne dépendent plus des polices du
+  système (voir [Jouer dans le navigateur](#jouer-dans-le-navigateur)).
 - **Signature vérifiée** : l'intégration continue compare la signature du
   benchmark de recherche à celle du dépôt sur les trois systèmes
   (16 131 533 nœuds en v1.4).
@@ -546,7 +550,8 @@ Edge, Firefox, Safari), sur ordinateur comme sur téléphone. Elle est en ligne
 depuis le disque : pas de serveur, pas d'installation. Le moteur y est le
 même que dans l'exécutable, compilé en WebAssembly ; il calcule sur la
 machine du joueur, et rien n'est envoyé nulle part, même depuis la page en
-ligne.
+ligne. Les pièces sont dessinées dans la page (SVG) : elles s'affichent de la
+même façon sur tous les systèmes.
 
 - **Jouer** : un coup se joue en cliquant sur la pièce puis sur sa case
   d'arrivée (les coups possibles sont marqués), en la faisant glisser, ou au
