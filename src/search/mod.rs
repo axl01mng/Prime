@@ -491,6 +491,12 @@ const ASPIRATION_MAX_WINDOW: Value = 1000;
 /// connaît pas (« internal iterative reduction »).
 const IIR_MIN_DEPTH: u32 = 4;
 
+/// Extension singulière : profondeur minimale du nœud, et marge sous le score
+/// de la table, par demi-coup de profondeur, que les autres coups doivent
+/// atteindre pour que le coup de la table ne soit pas « singulier ».
+const SINGULAR_MIN_DEPTH: u32 = 8;
+const SINGULAR_MARGIN: Value = 2;
+
 /// Note d'historique qui vaut un demi-coup de réduction en plus (note
 /// négative) ou en moins (note positive), dans la limite de deux.
 const LMR_HISTORY_STEP: i32 = 8192;
@@ -973,6 +979,10 @@ struct Worker<'a> {
     /// Coup joué depuis chaque nœud de la ligne en cours (`None` pour un
     /// coup nul), vu par l'historique des suites.
     played: [Option<PieceTo>; MAX_PLY],
+    /// Coup écarté de la recherche de chaque nœud de la ligne en cours :
+    /// le coup de la table, pendant la recherche qui teste s'il est
+    /// singulier.
+    excluded: [Option<Move>; MAX_PLY],
     /// Profondeur de l'itération en cours.
     root_depth: u32,
     /// Score de la dernière itération achevée, centre de la fenêtre
@@ -1027,6 +1037,7 @@ impl<'a> Worker<'a> {
             continuation: histories.continuation,
             evals: [NO_EVAL; MAX_PLY],
             played: [None; MAX_PLY],
+            excluded: [None; MAX_PLY],
             root_depth: 0,
             previous_score: None,
             nodes: 0,
@@ -1447,6 +1458,10 @@ impl<'a> Worker<'a> {
         }
         let pv_node = beta - alpha > 1;
         let original_alpha = alpha;
+        // Recherche sans le coup de la table, qui teste s'il est singulier :
+        // la table et les tables de finales parlent de la position avec tous
+        // ses coups, elles ne peuvent ni couper ni recevoir le résultat.
+        let excluded = self.excluded[ply];
 
         // Table de transposition : le coup connu sera essayé en premier, et
         // un score assez profond peut couper la recherche. Un score exact à
@@ -1456,7 +1471,7 @@ impl<'a> Worker<'a> {
         let tt_hit = self.tt.probe(hash, ply);
         let tt_move = tt_hit.and_then(|hit| hit.mv);
         if let Some(hit) = tt_hit {
-            if ply > 0 && hit.depth >= depth {
+            if ply > 0 && excluded.is_none() && hit.depth >= depth {
                 let cutoff = match hit.bound {
                     Bound::Exact => hit.score <= alpha || hit.score >= beta,
                     Bound::Lower => hit.score >= beta,
@@ -1474,7 +1489,12 @@ impl<'a> Worker<'a> {
         // gain ne peut valoir moins, une perte plus.
         let mut tb_floor = -INFINITY;
         let mut tb_ceiling = INFINITY;
-        if let Some((score, bound)) = self.probe_tablebases(board, depth, ply) {
+        let tablebases = if excluded.is_none() {
+            self.probe_tablebases(board, depth, ply)
+        } else {
+            None
+        };
+        if let Some((score, bound)) = tablebases {
             let cutoff = match bound {
                 Bound::Exact => true,
                 Bound::Lower => score >= beta,
@@ -1497,7 +1517,7 @@ impl<'a> Worker<'a> {
 
         // Les coups sont générés avant de tester l'horizon : une position sans
         // coup légal est un mat ou un pat, quelle que soit la profondeur.
-        let moves = if ply == 0 {
+        let mut moves = if ply == 0 {
             let mut moves = MoveList::new();
             for &mv in self.shared.root_moves.iter() {
                 if !self.root_excluded.contains(&mv) {
@@ -1515,6 +1535,17 @@ impl<'a> Worker<'a> {
                 DRAW
             };
         }
+        if let Some(excluded) = excluded {
+            let mut others = MoveList::new();
+            for &mv in moves.iter().filter(|&&mv| mv != excluded) {
+                others.push(mv);
+            }
+            // Seul coup légal : il est singulier.
+            if others.is_empty() {
+                return alpha;
+            }
+            moves = others;
+        }
         if ply >= MAX_PLY - 1 {
             return self.evaluate(board);
         }
@@ -1525,7 +1556,12 @@ impl<'a> Worker<'a> {
         // recherche serait chère et mal ordonnée. Elle se fait un demi-coup
         // moins profond ; l'itération suivante, qui trouvera un coup dans la
         // table, ira plus loin.
-        if self.extensions && ply > 0 && depth >= IIR_MIN_DEPTH && tt_move.is_none() {
+        if self.extensions
+            && ply > 0
+            && excluded.is_none()
+            && depth >= IIR_MIN_DEPTH
+            && tt_move.is_none()
+        {
             depth -= 1;
         }
 
@@ -1568,6 +1604,7 @@ impl<'a> Worker<'a> {
         if self.forward_pruning
             && !pv_node
             && !in_check
+            && excluded.is_none()
             && depth <= RFP_MAX_DEPTH
             && !is_decisive(beta)
             && eval - RFP_MARGIN * (depth - u32::from(improving)) as Value >= beta
@@ -1587,6 +1624,7 @@ impl<'a> Worker<'a> {
             && !in_check
             && depth >= NULL_MOVE_MIN_DEPTH
             && board.last_move() != Some(Move::NULL)
+            && excluded.is_none()
             && board.has_non_pawn_material(board.side_to_move())
             && !is_decisive(beta)
             && eval >= beta
@@ -1604,6 +1642,45 @@ impl<'a> Worker<'a> {
                 // pas prouvé (le coup nul n'est pas un vrai coup) : on s'en
                 // tient à bêta.
                 return if is_decisive(score) { beta } else { score };
+            }
+        }
+
+        // Extension singulière : si le coup de la table, connu pour un score
+        // au moins égal à s, est le seul à l'atteindre (une recherche moins
+        // profonde sans lui reste sous s moins une marge), c'est un coup
+        // forcé, cherché un demi-coup plus loin. Si au contraire un autre coup
+        // dépasse bêta même avec cette marge, le nœud est coupé : deux coups
+        // au moins réfutent la ligne (« multi-cut »).
+        let mut singular = false;
+        if let (Some(tt_move), Some(hit)) = (tt_move, tt_hit) {
+            if self.extensions
+                && ply > 0
+                && excluded.is_none()
+                && depth >= SINGULAR_MIN_DEPTH
+                && hit.depth + 3 >= depth
+                && hit.bound != Bound::Upper
+                && !is_decisive(hit.score)
+                && moves.contains(&tt_move)
+            {
+                let singular_beta = hit.score - SINGULAR_MARGIN * depth as Value;
+                self.excluded[ply] = Some(tt_move);
+                let score = self.negamax(
+                    board,
+                    (depth - 1) / 2,
+                    ply,
+                    singular_beta - 1,
+                    singular_beta,
+                );
+                self.excluded[ply] = None;
+                if self.stopped {
+                    return DRAW;
+                }
+                self.pv.clear(ply);
+                if score < singular_beta {
+                    singular = true;
+                } else if singular_beta >= beta {
+                    return singular_beta;
+                }
             }
         }
 
@@ -1679,11 +1756,15 @@ impl<'a> Worker<'a> {
                 0
             };
             // Un coup qui donne échec est cherché un demi-coup plus loin :
-            // la réponse est forcée, et la menace doit être tirée au clair.
-            // Pas au-delà du double de la profondeur de l'itération, pour que
-            // les suites d'échecs ne prolongent pas la recherche sans fin.
-            let extension =
-                u32::from(self.extensions && gives_check && ply < 2 * self.root_depth as usize);
+            // la réponse est forcée, et la menace doit être tirée au clair ;
+            // de même pour un coup singulier. Pas au-delà du double de la
+            // profondeur de l'itération, pour que les suites d'échecs ne
+            // prolongent pas la recherche sans fin.
+            let extension = u32::from(
+                self.extensions
+                    && (gives_check || (singular && tt_move == Some(mv)))
+                    && ply < 2 * self.root_depth as usize,
+            );
             let new_depth = depth - 1 + extension;
             self.played[ply] = Some(PieceTo::of(board, mv));
             self.make_move(board, mv);
@@ -1753,7 +1834,9 @@ impl<'a> Worker<'a> {
         } else {
             Bound::Upper
         };
-        self.tt.store(hash, best_move, best, depth, bound, ply);
+        if excluded.is_none() {
+            self.tt.store(hash, best_move, best, depth, bound, ply);
+        }
         best
     }
 
