@@ -10,7 +10,7 @@
 //! | `uci` | identification, options, puis `uciok` |
 //! | `isready` | `readyok`, immédiatement, même pendant une recherche |
 //! | `setoption name <nom> [value <valeur>]` | règle une option |
-//! | `ucinewgame` | nouvelle partie (la table de transposition est vidée) |
+//! | `ucinewgame` | nouvelle partie (table de transposition et historiques vidés) |
 //! | `position (startpos \| fen <fen>) [moves <coup>...]` | fixe la position |
 //! | `go [<paramètre>...]` | lance la recherche (voir [`GoCommand`]) |
 //! | `stop` | arrête la recherche, qui donne aussitôt son meilleur coup |
@@ -23,7 +23,7 @@
 //!
 //! Options :
 //! - `Hash` : taille de la table de transposition, en mégaoctets ;
-//! - `Clear Hash` : vide la table de transposition ;
+//! - `Clear Hash` : vide la table de transposition et les historiques ;
 //! - `Threads` : nombre de fils de recherche (voir la recherche parallèle
 //!   dans [`crate::search`]) ;
 //! - `MultiPV` : nombre de variantes à chercher, chacune avec un premier coup

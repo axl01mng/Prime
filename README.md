@@ -14,12 +14,12 @@ les interfaces graphiques d'échecs, et joue aussi dans le navigateur.
 
 | | |
 |---|---|
-| **Force** | environ 2915 Elo sur l'échelle de Stockfish 19 bridé (`UCI_Elo`) : 52,2 % des points contre Stockfish réglé à 2900, sur 200 parties à 10 s plus 0,1 s par coup |
-| **Évaluation** | un réseau de neurones (NNUE) appris sur 20 millions de positions tirées de ses propres parties, par un entraîneur écrit en Rust lui aussi |
-| **Recherche** | alpha-bêta avec table de transposition, élagages et réductions, sur un ou plusieurs fils ; 2,3 millions de nœuds par seconde sur un fil, la profondeur 20 en 1,5 s depuis la position initiale |
+| **Force** | environ 2980 Elo sur l'échelle de Stockfish 19 bridé (`UCI_Elo`) : 33,7 % des points contre Stockfish réglé à 3100, sur 600 parties à 10 s plus 0,1 s par coup |
+| **Évaluation** | un réseau de neurones (NNUE) appris sur 70 millions de positions tirées de ses propres parties, par un entraîneur écrit en Rust lui aussi |
+| **Recherche** | alpha-bêta avec table de transposition, élagages, réductions et extensions (dont les extensions singulières), sur un ou plusieurs fils ; temps de réflexion adapté au déroulement de la recherche ; 2,1 millions de nœuds par seconde sur un fil |
 | **Théorie** | tables de finales Syzygy, livre intégré de 40 variantes vérifiées par ses propres recherches, livres Polyglot |
 | **Pour jouer** | 21 niveaux de force, de 410 à 2750 Elo environ, et une page autonome pour jouer dans le navigateur (WebAssembly) |
-| **Code** | 18 700 lignes de Rust sans dépendance, 260 tests, compilé et testé sous Linux, Windows et macOS à chaque envoi |
+| **Code** | 19 600 lignes de Rust sans dépendance, 270 tests, compilé et testé sous Linux, Windows et macOS à chaque envoi |
 
 ## Version par version
 
@@ -79,7 +79,15 @@ des points sur 200 parties : environ 150 Elo de plus que la v1.1 sur cette
 compile et teste Prime sous Linux, Windows et macOS à chaque envoi, construit
 les exécutables des trois systèmes à chaque version, et met en ligne la page
 pour jouer contre lui ; les matchs entre versions sont désormais arbitrés par
-fastchess.
+fastchess. La v1.4 apprend deux nouveaux réseaux, le dernier sur 70 millions
+de positions, et affine la recherche : historiques gardés d'un coup à
+l'autre, extensions singulières, temps de réflexion adapté au déroulement de
+la recherche. Chaque changement a dû gagner son SPRT pour être gardé.
+Contre la v1.3, elle marque 75,8 % des points sur 600 parties
+(+354 −44 =202), environ +199 Elo ; contre Stockfish réglé à 3100 Elo,
+33,7 % des points sur 600 parties : environ 2980 sur cette échelle, 65 Elo
+de plus que la v1.2 et la v1.3. Comme pour la v1.1, le gain mesuré contre sa
+propre version précédente ne se retrouve qu'en partie contre un autre moteur.
 
 ## Fonctionnalités
 
@@ -387,7 +395,7 @@ fastchess.
   annoncée (1.70) et la construction de la page sont vérifiés aussi. Le
   benchmark de recherche y tourne sur les trois systèmes, et sa signature
   doit être partout celle qu'annonce le dépôt (`tests/bench-signature.txt`,
-  5 482 085 nœuds) : sur un fil, la recherche est déterministe (voir
+  5 482 085 nœuds en v1.3) : sur un fil, la recherche est déterministe (voir
   [Intégration continue](#intégration-continue)).
 - **Exécutables pour trois systèmes** : quand une version est marquée d'un
   tag, GitHub compile Prime pour Windows, Linux (x86-64 et ARM64) et macOS
@@ -399,6 +407,55 @@ fastchess.
   [fastchess](https://github.com/Disservin/fastchess), plus récent que
   cutechess-cli et conçu pour les cadences rapides ; cutechess-cli reste
   possible (voir [Tournois](#tournois)).
+
+### Deux réseaux et une recherche plus fine (v1.4)
+
+- **Deux nouveaux réseaux** : le quatrième réseau de Prime a appris sur
+  50 millions de positions, dont 20 millions tirées des parties de la v1.3 ;
+  le cinquième, celui de la v1.4, sur 70 millions, dont 20 millions tirées
+  des parties du moteur doté du quatrième (voir
+  [Entraîner le réseau](#entraîner-le-réseau)). Chacun a gagné son SPRT
+  contre le précédent (voir [Tournois](#tournois)). Les positions des
+  premières générations restent utiles : la quantité de données compte plus
+  que la force des parties qui les ont produites.
+- **Historiques gardés** : l'historique des coups tranquilles et celui des
+  suites de coups se gardent d'un coup à l'autre pendant la partie, comme la
+  table de transposition, au lieu de repartir de zéro à chaque recherche.
+- **Extensions singulières** : quand un coup est nettement le seul bon d'une
+  position, il est cherché un demi-coup plus loin ; quand deux coups au moins
+  réfutent la ligne, la position est coupée sans plus chercher (voir
+  [Architecture](#architecture)).
+- **Temps adapté à la recherche** : Prime s'arrête plus tôt quand son
+  meilleur coup ne change plus, et cherche plus longtemps quand il change ou
+  que son score baisse (voir [Gestion du temps](#gestion-du-temps)).
+- **Chaque changement mesuré** : ces trois changements de la recherche ont
+  chacun gagné leur SPRT, de +24 à +39 Elo ; deux autres essais, un
+  historique des prises et une table de transposition par paquets, n'ont
+  rien apporté et ont été écartés (voir [Tournois](#tournois)). Contre la
+  v1.3, la v1.4 marque 75,8 % des points sur 600 parties (+354 −44 =202),
+  environ +199 Elo.
+- **Plus rapide** : la quiescence ne génère plus que les prises et les
+  promotions, pour exactement la même recherche (environ 4 % plus vite),
+  et les releases ajoutent pour Windows et Linux un exécutable compilé pour
+  les processeurs récents (AVX2, depuis 2013 environ), environ 11 % plus
+  rapide (voir [Télécharger](#télécharger)).
+- **Tables de finales lues à la demande** : les fichiers sont vérifiés dès
+  que l'option `SyzygyPath` est donnée, hors de toute recherche, et leurs
+  données lues par pages, dans un cache de 16 Mo au plus (voir
+  [Tables de finales](#tables-de-finales)).
+- **Livre coupé par défaut en UCI** : une interface ou un tournoi qui fournit
+  ses propres ouvertures n'est plus surpris par le livre de Prime ; l'option
+  `OwnBook` le remet (voir [Livre d'ouvertures](#livre-douvertures)).
+- **Livre revérifié** : jugées par la v1.4, cinq variantes de plus finissent
+  sur un avantage d'un pion ou plus pour les blancs ; Prime ne les joue plus
+  avec les noirs, soit neuf variantes réservées aux blancs au lieu de quatre
+  (voir [Livre d'ouvertures](#livre-douvertures)).
+- **Signature vérifiée** : l'intégration continue compare la signature du
+  benchmark de recherche à celle du dépôt sur les trois systèmes
+  (16 131 533 nœuds en v1.4).
+- **Contre Stockfish** : contre Stockfish 19 réglé à 3100 Elo, 33,7 % des
+  points sur 600 parties (+88 −284 =228), soit environ 2980 sur cette échelle
+  et 65 Elo de plus que la v1.3 (voir [Tournois](#tournois)).
 
 ## Télécharger
 
@@ -421,7 +478,11 @@ graphique (voir [Utilisation](#utilisation)).
 | `SHA256SUMS.txt` | les empreintes SHA-256 des fichiers |
 
 Les exécutables pour Linux et macOS sont joints depuis la v1.3 (la v1.0 à la
-v1.2 n'avaient que celui de Windows). Sous Linux et macOS, il faut d'abord
+v1.2 n'avaient que celui de Windows). Depuis la v1.4, Windows et Linux sur
+PC en ont deux : celui marqué `avx2` est compilé pour les processeurs x86-64
+de niveau v3 (AVX2, chez Intel depuis 2013, chez AMD depuis 2015), et
+calcule environ 11 % plus vite ; il ne fonctionne pas sur un processeur plus
+ancien, auquel convient l'autre. Sous Linux et macOS, il faut d'abord
 rendre le fichier exécutable : `chmod +x prime-X.Y.Z-…`. macOS bloque au
 premier lancement les programmes téléchargés qui ne viennent pas d'un
 développeur enregistré auprès d'Apple ; pour l'autoriser :
@@ -522,7 +583,7 @@ uci
 isready
 position startpos moves e2e4 e7e5
 go depth 5
-id name Prime 1.3.0
+id name Prime 1.4.0
 id author Axel Besombes
 option name Hash type spin default 16 min 1 max 4096
 option name Clear Hash type button
@@ -541,11 +602,11 @@ option name Syzygy50MoveRule type check default true
 option name SyzygyProbeLimit type spin default 7 min 0 max 7
 uciok
 readyok
-info depth 1 seldepth 3 score cp 48 nodes 35 nps 200918 hashfull 0 time 0 pv g1f3
-info depth 2 seldepth 4 score cp 43 nodes 129 nps 398517 hashfull 0 time 0 pv g1f3 g8f6 f3e5 f6e4
-info depth 3 seldepth 5 score cp 43 nodes 264 nps 367278 hashfull 0 time 0 pv g1f3 g8f6 f3e5 f6e4
-info depth 4 seldepth 6 score cp 37 nodes 693 nps 695922 hashfull 1 time 0 pv f1c4 f8c5 g1f3 b8c6
-info depth 5 seldepth 12 score cp 50 nodes 1910 nps 1137310 hashfull 1 time 1 pv g1f3 b8c6 f1c4 f8c5 a2a3
+info depth 1 seldepth 3 score cp 45 nodes 35 nps 402298 hashfull 0 time 0 pv g1f3
+info depth 2 seldepth 4 score cp 29 nodes 124 nps 510288 hashfull 0 time 0 pv g1f3 b8c6
+info depth 3 seldepth 5 score cp 44 nodes 310 nps 693357 hashfull 0 time 0 pv g1f3 g8f6 f1c4
+info depth 4 seldepth 6 score cp 40 nodes 564 nps 968240 hashfull 1 time 0 pv g1f3 g8f6 f3e5 f6e4
+info depth 5 seldepth 8 score cp 62 nodes 1081 nps 1261671 hashfull 1 time 0 pv g1f3 b8c6 f1c4 g8f6 b1c3
 bestmove g1f3
 ```
 
@@ -566,7 +627,7 @@ d'ouvertures est annoncé par `info string book move <coup>`, sans recherche.
 | `uci` | identification, options, puis `uciok` |
 | `isready` | `readyok`, immédiatement, même pendant une recherche |
 | `setoption name Hash value <Mo>` | taille de la table de transposition (16 Mo par défaut, de 1 à 4096) ; la table est vidée |
-| `setoption name Clear Hash` | vide la table de transposition |
+| `setoption name Clear Hash` | vide la table de transposition et les historiques |
 | `setoption name Threads value <n>` | nombre de fils de recherche (1 par défaut, de 1 à 256) |
 | `setoption name MultiPV value <n>` | nombre de variantes cherchées et annoncées (1 par défaut, de 1 à 256 ; voir [Plusieurs variantes](#plusieurs-variantes)) |
 | `setoption name Skill Level value <n>` | niveau de force, de 0 à 20 (pleine force, par défaut ; voir [Niveaux de force](#niveaux-de-force)) |
@@ -580,7 +641,7 @@ d'ouvertures est annoncé par `info string book move <coup>`, sans recherche.
 | `setoption name SyzygyProbeDepth value <n>` | profondeur restante minimale pour consulter les tables dans l'arbre (1 par défaut) |
 | `setoption name Syzygy50MoveRule value <true\|false>` | gains et pertes au-delà de la règle des 50 coups comptés comme nuls (par défaut) |
 | `setoption name SyzygyProbeLimit value <n>` | nombre maximal de pièces des positions consultées (7 par défaut, 0 : jamais) |
-| `ucinewgame` | nouvelle partie : retour à la position initiale, table de transposition vidée |
+| `ucinewgame` | nouvelle partie : retour à la position initiale, table de transposition et historiques vidés |
 | `position startpos [moves <coup>...]` | position initiale, suivie de coups en notation UCI |
 | `position fen <fen> [moves <coup>...]` | position donnée en FEN, suivie de coups |
 | `go <paramètres>` | lance la recherche (voir ci-dessous) |
@@ -623,32 +684,52 @@ son terme et donne son coup avant que le programme s'arrête.
 
 À la pendule, Prime vise pour chaque coup une part égale du temps restant
 (un trentième, ou `1/movestogo` si la cadence le précise), plus les trois
-quarts de l'incrément. Il ne commence plus de nouvelle profondeur passé la
-moitié de ce temps visé, et interrompt la profondeur en cours à trois fois ce
-temps (jamais plus des trois quarts du temps restant). Une profondeur
-interrompue compte si son premier coup, le meilleur de la profondeur
-précédente, a été entièrement cherché : le coup joué est alors le meilleur
-qu'elle a trouvé. Sinon, c'est celui de la dernière profondeur terminée. La
-profondeur 1 va toujours à son terme, pour qu'il y ait toujours un coup à
-jouer ; un coup forcé (seul coup légal) est joué tout de suite.
+quarts de l'incrément. Il ne commence plus de nouvelle profondeur passé une
+borne souple, la moitié de ce temps visé, et interrompt la profondeur en
+cours à une borne ferme, trois fois ce temps (jamais plus des trois quarts du
+temps restant). Une profondeur interrompue compte si son premier coup, le
+meilleur de la profondeur précédente, a été entièrement cherché : le coup
+joué est alors le meilleur qu'elle a trouvé. Sinon, c'est celui de la
+dernière profondeur terminée. La profondeur 1 va toujours à son terme, pour
+qu'il y ait toujours un coup à jouer ; un coup forcé (seul coup légal) est
+joué tout de suite.
+
+Depuis la v1.4, la borne souple suit la recherche. Elle est multipliée par 2
+quand le meilleur coup vient de changer, puis par 1,4, 1,1, 0,9 et 0,75 quand
+il est resté le même 1, 2, 3, puis 4 profondeurs de suite ou plus ; et par
+1 + b/200 quand le score a baissé de b centipions depuis la profondeur
+précédente, entre 0,8 et 1,5 : une baisse d'un pion fait chercher moitié plus
+longtemps, une hausse abrège d'au plus 20 %. Elle ne dépasse jamais la borne
+ferme. Le temps gagné sur les coups évidents sert ainsi aux positions
+difficiles : mesuré par un SPRT, environ +39 Elo (voir
+[Tournois](#tournois)). À temps fixe (`go movetime`), rien ne change.
 
 Exemple réel, 60 s plus 1 s par coup, depuis la position initiale :
 
 ```text
 $ printf 'position startpos\ngo wtime 60000 btime 60000 winc 1000 binc 1000\n' | prime
-info depth 1 seldepth 1 score cp 22 nodes 22 nps 200364 hashfull 0 time 0 pv b1c3
+info depth 1 seldepth 1 score cp 49 nodes 24 nps 349344 hashfull 0 time 0 pv d2d4
 ...
-info depth 19 seldepth 28 score cp 45 nodes 2257147 nps 2123377 hashfull 377 time 1062 pv e2e4 e7e5 g1f3 b8c6 d2d4 e5d4 f3d4 g8f6 d4c6 b7c6 f1d3 d7d5 e4d5 c6d5 e1g1 f8e7 b1c3 e8g8 f1e1
-info depth 20 seldepth 27 score cp 47 nodes 3088890 nps 2123743 hashfull 470 time 1454 pv e2e4 e7e5 g1f3 b8c6 d2d4 e5d4 f3d4 g8f6 d4c6 b7c6 e4e5 d8e7 d1e2 f6d5 b1d2 a8b8 d2b3 a7a5 a2a3 a5a4
+info depth 17 seldepth 25 score cp 49 nodes 1984440 nps 1761835 hashfull 338 time 1126 pv e2e4 e7e6 d2d4 d7d5 e4e5 c7c5 c2c3 b8c6 g1f3 c8d7 f1e2 c5d4 c3d4 g8e7 b1c3 e7f5 e1g1 f8e7 f1e1 e8g8
+info depth 18 seldepth 26 score cp 53 nodes 2447098 nps 1746446 hashfull 387 time 1401 pv e2e4 e7e5 g1f3 b8c6 d2d4 e5d4 f3d4 g8f6 d4c6 b7c6 f1d3 d7d5 e4d5 c6d5 e1g1 f8e7 c2c4 e8g8 c4d5 d8d5
+info depth 19 seldepth 29 score cp 47 nodes 3184660 nps 1648976 hashfull 487 time 1931 pv e2e4 e7e5 g1f3 b8c6 d2d4 e5d4 f3d4 g8f6 d4c6 b7c6 f1d3 d7d5 e4d5 c6d5 e1g1 f8e7 c2c4 d5c4 d1a4 c8d7 a4c4 e8g8 f1d1 a8b8 b1c3
 bestmove e2e4
 ```
 
-Temps visé : 59,97 s / 30 + 0,75 s ≈ 2,75 s, dont la moitié fait 1,37 s. La
-profondeur 19 s'est terminée à 1,06 s, avant cette borne : la profondeur 20 a
-donc commencé, et s'est terminée à 1,45 s ; la moitié du temps visé étant
-passée, le moteur a joué. Avec la même cadence, la v1.1 terminait la
-profondeur 18 à 1,11 s, puis la profondeur 19 à 1,71 s ; la v1.0 terminait la
-profondeur 14 à 1,17 s, puis la profondeur 15 à 2,07 s ; la v0.9 terminait la
+Temps visé : 59,97 s / 30 + 0,75 s ≈ 2,75 s, dont la moitié, 1,37 s, est la
+borne souple de base. Après la profondeur 17, terminée à 1,13 s, le meilleur
+coup (`e2e4`) n'était le même que depuis une profondeur, et le score venait
+de baisser de 23 centipions : la borne souple valait 1,37 × 1,4 × 1,115 ≈
+2,15 s, et la profondeur 18 a commencé. Elle s'est terminée à 1,40 s, avec le
+même coup (deux profondeurs de suite) et un score remonté de 4 centipions :
+borne à 1,37 × 1,1 × 0,98 ≈ 1,48 s, pas encore atteinte, d'où la
+profondeur 19. Terminée à 1,93 s, toujours avec `e2e4` et un score en baisse
+de 6 centipions, elle a fixé la borne à 1,37 × 0,9 × 1,03 ≈ 1,27 s, déjà
+passée : le moteur a joué. Avec la même cadence et une borne souple fixe de
+1,37 s, la v1.2 terminait la profondeur 19 à 1,06 s, puis la profondeur 20 à
+1,45 s, et jouait ; la v1.1 terminait la profondeur 18 à 1,11 s, puis la
+profondeur 19 à 1,71 s ; la v1.0 terminait la profondeur 14 à 1,17 s, puis
+la profondeur 15 à 2,07 s ; la v0.9 terminait la
 profondeur 14 à 1,55 s, après la borne, et jouait donc sans commencer la
 profondeur 15 ; la v0.8 terminait de justesse la profondeur 14 avant la borne
 (à 1,368 s), et atteignait donc la profondeur 15, en 2,18 s ; la v0.5
@@ -658,7 +739,10 @@ moins vite que la v0.5 (son évaluation est plus coûteuse), mais joue mieux.
 La v1.1 visite encore moins de positions par seconde que la v1.0 (1,9 million
 au lieu de 3,5), mais elle en écarte tant qu'elle va quatre demi-coups plus
 loin : voir les parties plus bas. La v1.2, avec son nouveau réseau, va encore
-un demi-coup plus loin, à 2,1 millions de positions par seconde.
+un demi-coup plus loin, à 2,1 millions de positions par seconde. La v1.4 va
+moins loin en profondeur nominale : ses extensions singulières allongent les
+lignes forcées, si bien qu'une profondeur lui coûte plus de nœuds mais voit
+plus loin là où il le faut (voir [Benchmark](#benchmark)).
 
 ### Chercher un coup
 
@@ -729,7 +813,9 @@ c2c3`). En v1.1, avec le même réseau, il n'en faut plus que 1 416 : la
 variante joue les mêmes coups dans un autre ordre (`g1f3 b8c6 f1c4 f8c5
 c2c3`), pour la même position finale et le même score. En v1.2, avec le
 troisième réseau, il en faut 1 910, pour un score de +50 et la même
-variante, à son dernier coup près (`a2a3` au lieu de `c2c3`).
+variante, à son dernier coup près (`a2a3` au lieu de `c2c3`). En v1.4, avec
+le cinquième réseau, il en faut 1 081, pour un score de +62 et une variante
+qui développe les deux cavaliers (`g1f3 b8c6 f1c4 g8f6 b1c3`).
 
 ### Évaluer une position
 
@@ -757,8 +843,8 @@ Mop-up:                +0
 Evaluation (white):    +125 cp
 Evaluation (to move):  -125 cp
 
-Network (to move):     -109 cp
-Network + endgame:     -109 cp
+Network (to move):     -115 cp
+Network + endgame:     -115 cp
 ```
 
 Chaque ligne donne la valeur du terme pour les blancs moins celle pour les
@@ -802,8 +888,8 @@ Mop-up:                +0
 Evaluation (white):    +69 cp
 Evaluation (to move):  +69 cp
 
-Network (to move):     +180 cp
-Network + endgame:     +90 cp
+Network (to move):     +125 cp
+Network + endgame:     +62 cp
 ```
 
 L'évaluation classique et le réseau sur quelques positions (`prime eval`,
@@ -811,20 +897,20 @@ centipions du point de vue du camp au trait) :
 
 | position | classique | réseau | réseau et finales |
 |----------|----------:|-------:|------------------:|
-| position initiale | 0 | +35 | +35 |
-| après 1.e4 (noirs au trait) | −56 | −13 | −13 |
-| sans la dame noire, blancs au trait | +879 | +1841 | +1841 |
-| sans la dame noire, noirs au trait | −879 | −1779 | −1779 |
-| fou et cavalier contre roi (`8/8/8/4k3/8/8/8/2N1KB2 w - -`) | +734 | +496 | +734 |
-| cavalier contre roi (`8/8/4k3/8/8/3K4/8/6N1 w - -`) | 0 | +390 | 0 |
-| fous de couleurs opposées (ci-dessus) | +69 | +180 | +90 |
-| position 3 du benchmark | −54 | +60 | +60 |
+| position initiale | 0 | +34 | +34 |
+| après 1.e4 (noirs au trait) | −56 | −42 | −42 |
+| sans la dame noire, blancs au trait | +879 | +1754 | +1754 |
+| sans la dame noire, noirs au trait | −879 | −1685 | −1685 |
+| fou et cavalier contre roi (`8/8/8/4k3/8/8/8/2N1KB2 w - -`) | +734 | +376 | +734 |
+| cavalier contre roi (`8/8/4k3/8/8/3K4/8/6N1 w - -`) | 0 | +252 | 0 |
+| fous de couleurs opposées (ci-dessus) | +69 | +125 | +62 |
+| position 3 du benchmark | −54 | +85 | +85 |
 
-Pour le réseau de la v1.2, une dame de plus vaut environ 18 pions (avoir le
-trait en plus vaut 62 centipions de mieux), contre plus de 14 pour celui de la
-v1.0, plus de 10 pour celui de la v0.9 et 8,8 pour l'évaluation classique.
-Contre un roi seul, l'évaluation
-classique prend le relais ; avec cavalier contre roi, le facteur d'échelle
+Pour le réseau de la v1.4, une dame de plus vaut environ 17 pions (avoir le
+trait en plus vaut 69 centipions de mieux), contre 18 pour celui de la v1.2,
+plus de 14 pour celui de la v1.0, plus de 10 pour celui de la v0.9 et 8,8
+pour l'évaluation classique. Contre un roi seul, l'évaluation classique
+prend le relais ; avec cavalier contre roi, le facteur d'échelle
 ramène le réseau à 0.
 
 ### Plusieurs variantes
@@ -838,18 +924,18 @@ première. Les trois meilleurs coups de la position initiale :
 
 ```text
 $ printf 'setoption name MultiPV value 3\nposition startpos\ngo depth 12\n' | prime
-info depth 1 seldepth 1 multipv 1 score cp 22 nodes 65 nps 497322 hashfull 0 time 0 pv b1c3
-info depth 1 seldepth 1 multipv 2 score cp 21 nodes 65 nps 497322 hashfull 0 time 0 pv d2d4
-info depth 1 seldepth 1 multipv 3 score cp 13 nodes 65 nps 497322 hashfull 0 time 0 pv e2e4
+info depth 1 seldepth 1 multipv 1 score cp 49 nodes 68 nps 666013 hashfull 0 time 0 pv d2d4
+info depth 1 seldepth 1 multipv 2 score cp 42 nodes 68 nps 666013 hashfull 0 time 0 pv e2e4
+info depth 1 seldepth 1 multipv 3 score cp 32 nodes 68 nps 666013 hashfull 0 time 0 pv g1f3
 …
-info depth 12 seldepth 26 multipv 1 score cp 34 nodes 177899 nps 2190898 hashfull 32 time 81 pv e2e4 e7e5 g1f3 b8c6 d2d4 e5d4 f3d4 g8f6 d4c6 b7c6 b1c3 f8b4
-info depth 12 seldepth 26 multipv 2 score cp 33 nodes 177899 nps 2190898 hashfull 32 time 81 pv d2d4 g8f6 g1f3 e7e6 c1f4 d7d5 e2e3 f8d6 f1b5 c8d7 b5d3 d6f4 e3f4
-info depth 12 seldepth 26 multipv 3 score cp 33 nodes 177899 nps 2190898 hashfull 32 time 81 pv g1f3 g8f6 d2d4 e7e6 c1f4 d7d5 e2e3 f8d6 f1b5 c8d7 b5d3 d6f4 e3f4
+info depth 12 seldepth 22 multipv 1 score cp 53 nodes 144754 nps 1930359 hashfull 24 time 74 pv e2e4 c7c5 g1f3 e7e6 f1e2 b8c6 c2c3 d7d5 e4d5 e6d5 d2d4 g8f6
+info depth 12 seldepth 22 multipv 2 score cp 28 nodes 144754 nps 1930359 hashfull 24 time 74 pv g1f3 g8f6 e2e3 e7e6 f1e2 d7d5 c2c4 f8e7 d2d4 d5c4 e2c4 c7c5
+info depth 12 seldepth 22 multipv 3 score cp 28 nodes 144754 nps 1930359 hashfull 24 time 74 pv d2d4 d7d5 g1f3 e7e6 c2c4 g8f6 e2e3 f8e7 f1e2 d5c4 e2c4 c7c5
 bestmove e2e4
 ```
 
-À la profondeur 12, 1.e4, 1.d4 et 1.Nf3 se tiennent en un centipion ; le
-livre d'ouvertures n'intervient pas, puisque `go depth` est une analyse.
+À la profondeur 12, 1.e4 devance 1.Nf3 et 1.d4, à égalité, de 25 centipions ;
+le livre d'ouvertures n'intervient pas, puisque `go depth` est une analyse.
 
 Chercher n variantes coûte à peu près n fois plus cher : à temps égal, la
 recherche va moins loin. Elle ne s'arrête d'elle-même sur un mat que quand
@@ -888,7 +974,7 @@ Force de chaque niveau, mesurée contre Stockfish 19 réglé en Elo, à 10 s plu
 |      8 | 1470 |     18 | 2740 |
 |      9 | 1660 |     19 | 2750 |
 
-Le niveau 20, la pleine force, se situe vers 2915 sur la même échelle. Les
+Le niveau 20, la pleine force, se situe vers 2980 sur la même échelle. Les
 niveaux 1, 3, 7 et 17 sont interpolés entre leurs voisins ; les autres sont
 mesurés à ±80 Elo près environ (jusqu'à ±190 sous le niveau 5). Ce sont des
 Elo de moteurs, sur l'échelle de Stockfish : ils ne se comparent pas
@@ -968,10 +1054,10 @@ racine :
 ```text
 $ printf 'setoption name SyzygyPath value C:/syzygy\nposition fen 8/8/8/4k3/8/8/8/3QK3 w - - 0 1\ngo depth 10\n' | prime
 info string Found 145 WDL and 145 DTZ tablebase files (up to 5 pieces)
-info depth 1 seldepth 2 score cp 20000 nodes 25 nps 32946 hashfull 0 tbhits 21 time 0 pv e1f2
-info depth 2 seldepth 4 score cp 20000 nodes 215 nps 212366 hashfull 0 tbhits 21 time 1 pv d1h5 e5e4 e1e2
+info depth 1 seldepth 2 score cp 20000 nodes 25 nps 82128 hashfull 0 tbhits 21 time 0 pv e1f2
+info depth 2 seldepth 4 score cp 20000 nodes 215 nps 368150 hashfull 0 tbhits 21 time 0 pv d1h5 e5e4 e1e2
 …
-info depth 10 seldepth 15 score cp 20000 nodes 68655 nps 4445444 hashfull 6 tbhits 21 time 15 pv e1f2 e5e6 d1d4 e6e7 f2e3 e7e6 e3e4 e6e7 e4f5 e7f7
+info depth 10 seldepth 15 score cp 20000 nodes 68545 nps 4038734 hashfull 6 tbhits 21 time 16 pv e1f2 e5e6 d1d4 e6e7 f2e3 e7e6 e3e4 e6e7 e4f5 e7f7
 bestmove e1f2
 ```
 
@@ -1015,13 +1101,13 @@ FEN:  rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2
 Hash: 3081db1d778ec2d7
 
 Book moves:
-  Nc6      b8c6   weight     8   89 %
-  Nf6      g8f6   weight     1   11 %
+  Nc6      b8c6   weight     7   88 %
+  Nf6      g8f6   weight     1   13 %
 ```
 
-Parmi les variantes que Prime joue avec les noirs, huit continuent par
-2…Nc6 et une par 2…Nf6 (la défense Petrov) : Prime joue le premier huit fois
-sur neuf.
+Parmi les variantes que Prime joue avec les noirs, sept continuent par
+2…Nc6 et une par 2…Nf6 (la défense Petrov) : Prime joue le premier sept fois
+sur huit (les parts sont arrondies).
 
 `prime book --file <livre.bin> …` fait de même avec un livre Polyglot, et
 `prime book export prime.bin` écrit le livre intégré dans ce format, pour
@@ -1033,24 +1119,32 @@ variante :
 ```text
 $ prime book verify --ends --depth 20 --threads 1
 Espagnole, fermée (Tchigorine)
-  end of line: cp 37 for White
-Espagnole, fermée (Breyer)
-  end of line: cp 77 for White
+  end of line: cp 33 for White
+Espagnole, fermée (Breyer) [White only]
+  end of line: cp 167 for White
 …
 Sicilienne Najdorf, 6.Bg5 [White only]
-  end of line: cp 155 for White
+  end of line: cp 137 for White
 …
 Anglaise, sicilienne inversée
-  end of line: cp -47 for White
+  end of line: cp 3 for White
 Réti, attaque est-indienne
-  end of line: cp 47 for White
+  end of line: cp 74 for White
 
-40 line ends searched to depth 20 in 1 min 46 s
+40 line ends searched to depth 20 in 2 min 27 s
 ```
 
-Les quatre variantes réservées aux blancs (`[White only]`) sont celles dont
-la position finale leur donne au moins un pion d'avance : Najdorf 6.Bg5
-(+155), slave (+141), scandinave (+107) et Pirc (+100).
+Les variantes réservées aux blancs (`[White only]`) sont celles dont la
+position finale leur donne au moins un pion d'avance. Jugées par la v1.2,
+elles étaient quatre : Najdorf 6.Bg5, slave, scandinave et Pirc. Jugées par
+la v1.4, ces quatre-là le restent (+137, +133, +141 et +140), et cinq
+autres les rejoignent : Espagnole Breyer (+167), gambit dame refusé 5.Bf4
+(+155), est-indienne classique (+117), dragon accéléré Maroczy (+109) et
+Grünfeld d'échange (+103). Avec les noirs, Prime répond toujours à 1.e4 par
+1…e5, 1…c5, 1…e6 ou 1…c6, et à 1.d4 par 1…d5 ou 1…Nf6. Coup par coup, à la
+profondeur 16 (`prime book verify --depth 16`, 4 min sur 8 fils), la v1.4
+juge 6 des 808 coups du livre plus d'un pion moins bons que son propre choix
+(1,4 pion au plus) ; la v1.2 en comptait 4.
 
 ### perft et divide
 
@@ -1119,41 +1213,42 @@ moteurs : c'est possible parce que le générateur ne produit que des coups
 légaux.
 
 **Recherche.** Cherche chaque position de référence à une profondeur fixe,
-avec une table de transposition vidée avant chaque position, sur un seul fil
+avec une table de transposition et des historiques vidés avant chaque
+position, sur un seul fil
 sauf si on en demande plus. Avec un seul fil, le nombre total de nœuds est une
 signature : il ne change que si la recherche ou l'évaluation change. La
 signature attendue est notée dans `tests/bench-signature.txt`, que
 l'intégration continue vérifie.
 
-Résultats de la v1.2 sur la machine de développement (`prime bench`, un seul
-fil). Les temps varient d'une exécution à l'autre : avec un code perft
-identique, la mesure de la v0.1 donnait 238 Mnps au total, celle de la v0.3
-341 Mnps, celle de la v0.5 356 Mnps, celle de la v0.6 331 Mnps, celle de la
-v0.8 358,5 Mnps, celle de la v0.9 347,7 Mnps, celle de la v1.0 355,2 Mnps,
-celle de la v1.1 336,3 Mnps (un autre programme occupant alors environ un
-cœur).
+Résultats de la v1.4 sur la machine de développement (`prime bench`, un seul
+fil, un jeu occupant alors environ deux cœurs sur huit). Les temps varient
+d'une exécution à l'autre : avec un code perft identique, la mesure de la
+v0.1 donnait 238 Mnps au total, celle de la v0.3 341 Mnps, celle de la v0.5
+356 Mnps, celle de la v0.6 331 Mnps, celle de la v0.8 358,5 Mnps, celle de la
+v0.9 347,7 Mnps, celle de la v1.0 355,2 Mnps, celle de la v1.1 336,3 Mnps (un
+autre programme occupant alors environ un cœur), celle de la v1.2 360,0 Mnps.
 
 | perft              | profondeur |      nœuds | temps (s) |     vitesse |
 |--------------------|-----------:|-----------:|----------:|------------:|
-| startpos           |          6 | 119060324  |     0,321 | 370,9 Mnps  |
-| kiwipete           |          5 | 193690690  |     0,418 | 463,6 Mnps  |
-| position3          |          7 | 178633661  |     0,783 | 228,0 Mnps  |
-| position4          |          5 | 15833292   |     0,041 | 385,3 Mnps  |
-| position4-mirrored |          5 | 15833292   |     0,041 | 386,0 Mnps  |
-| position5          |          5 | 89941194   |     0,214 | 420,6 Mnps  |
-| position6          |          5 | 164075551  |     0,340 | 482,3 Mnps  |
-| **total**          |            | 777068004  |     2,158 | **360,0 Mnps** |
+| startpos           |          6 | 119060324  |     0,349 | 341,2 Mnps  |
+| kiwipete           |          5 | 193690690  |     0,570 | 339,5 Mnps  |
+| position3          |          7 | 178633661  |     0,834 | 214,3 Mnps  |
+| position4          |          5 | 15833292   |     0,043 | 368,4 Mnps  |
+| position4-mirrored |          5 | 15833292   |     0,042 | 375,8 Mnps  |
+| position5          |          5 | 89941194   |     0,221 | 406,2 Mnps  |
+| position6          |          5 | 164075551  |     0,363 | 452,6 Mnps  |
+| **total**          |            | 777068004  |     2,422 | **320,8 Mnps** |
 
 | recherche          | profondeur |     nœuds | temps (s) |    vitesse | coup  | score    |
 |--------------------|-----------:|----------:|----------:|-----------:|-------|----------|
-| startpos           |         16 | 708099    |     0,343 |  2,1 Mnps  | e2e4  | cp 62    |
-| kiwipete           |         17 | 530367    |     0,254 |  2,1 Mnps  | e2a6  | cp -147  |
-| position3          |         25 | 2097294   |     0,666 |  3,1 Mnps  | b4f4  | cp 291   |
-| position4          |         18 | 581171    |     0,266 |  2,2 Mnps  | c4c5  | cp -833  |
-| position4-mirrored |         18 | 556092    |     0,255 |  2,2 Mnps  | c5c4  | cp -804  |
-| position5          |         17 | 860638    |     0,417 |  2,1 Mnps  | d7c8q | cp 1016  |
-| position6          |         18 | 967792    |     0,500 |  1,9 Mnps  | c3d5  | cp 311   |
-| **total**          |            | 6301453   |     2,701 | **2,3 Mnps** |     |          |
+| startpos           |         16 | 1539758   |     0,793 |  1,9 Mnps  | e2e4  | cp 72    |
+| kiwipete           |         17 | 1260708   |     0,637 |  2,0 Mnps  | e2a6  | cp -185  |
+| position3          |         25 | 5668036   |     1,967 |  2,9 Mnps  | b4f4  | cp 258   |
+| position4          |         18 | 1650434   |     0,855 |  1,9 Mnps  | c4c5  | cp -790  |
+| position4-mirrored |         18 | 1900493   |     1,009 |  1,9 Mnps  | c5c4  | cp -831  |
+| position5          |         17 | 2341729   |     1,282 |  1,8 Mnps  | d7c8q | cp 960   |
+| position6          |         18 | 1770375   |     1,019 |  1,7 Mnps  | c3d5  | cp 356   |
+| **total**          |            | 16131533  |     7,562 | **2,1 Mnps** |     |          |
 
 Les profondeurs du benchmark de recherche sont relevées à chaque version qui
 accélère la recherche (en v0.5, de 3 à 6 demi-coups selon la position ; en
@@ -1215,6 +1310,27 @@ depuis la position initiale). Le réseau a la même taille, donc le même coût 
 lancés en alternance, deux fois chacun, les benchmarks de recherche de la
 v1.1 et de la v1.2 tournent à 2,2 et 2,0 Mnps pour la première, à 2,1 et
 2,3 Mnps pour la seconde.
+
+La v1.4 change le réseau et la recherche. Aux mêmes profondeurs, elle visite
+16 131 533 nœuds, 2,6 fois plus que la v1.2 et la v1.3, et joue les mêmes
+coups sur les sept positions. Ce n'est pas une recherche moins efficace : les
+extensions singulières prolongent les lignes où un seul coup tient, si bien
+qu'une profondeur nominale voit plus loin qu'avant, et coûte plus cher.
+Lancés en alternance, deux fois chacun, les benchmarks de recherche de la
+v1.3 et de la v1.4 tournent tous deux à 2,1 puis 2,0 Mnps : la quiescence
+plus rapide compense le coût des nouveautés. La profondeur atteinte ne se
+compare donc plus d'une version à l'autre : en 2 s par coup (`go movetime`),
+la v1.4 atteint une profondeur nominale moindre que la v1.3 sur les sept
+positions (de 1 à 5 demi-coups de moins, par exemple 19 au lieu de 20 depuis
+la position initiale), et la bat pourtant nettement (voir
+[Tournois](#tournois)).
+
+L'exécutable AVX2 (compilé pour les processeurs x86-64 de niveau v3) fait la
+même recherche, plus vite : sur le même benchmark, alors à 5 482 085 nœuds,
+la meilleure de cinq mesures en alternance (un jeu tournait aussi sur la
+machine) passait de 2,61 s à 2,34 s, soit environ 11 % de mieux. La quiescence qui ne génère que les coups tactiques,
+mesurée de même avant et après, avait fait passer ce temps de 2,70 s à
+2,61 s, environ 4 % de mieux, pour exactement les mêmes nœuds.
 
 **Plusieurs fils.** `prime bench search <fils>` fait la même recherche sur
 plusieurs fils. Deux mesures de la v0.8 pour chaque nombre de fils (totaux du
@@ -1807,6 +1923,86 @@ l'autre, A ne vaut pas mieux que le réseau de la v1.3 : vingt millions de
 positions ne suffisent plus, même tirées de parties plus fortes. C a été
 retenu.
 
+**Cinquième réseau (v1.4).** Les parties du moteur doté du réseau C ont
+donné à leur tour 20 millions de positions, et le cinquième réseau a appris sur ces positions
+ajoutées aux 50 millions du quatrième (voir
+[Entraîner le réseau](#entraîner-le-réseau)). Même SPRT, 6 parties à la
+fois :
+
+| réseau | positions apprises | adversaire | parties | score | points | Elo | verdict |
+|--------|--------------------|------------|--------:|------:|-------:|----:|---------|
+| 5 | 70 millions (v1.0, v1.1, v1.3 et réseau C) | C | 916 | +279 −211 =426 | 53,7 % | +26 ± 16 | H1 |
+
+Aucune partie n'a été perdue au temps : le cinquième réseau est celui de la
+v1.4.
+
+**Recherche (v1.4).** Cinq changements de la recherche ont été essayés
+l'un après l'autre, chacun contre la version qui avait gardé les
+précédents, par un SPRT [0, 10] à 5 s plus 0,05 s par coup, 2000 parties au
+plus, 6 parties à la fois ; un essai qui n'a pas conclu après 2000 parties
+compte comme un échec. Par exemple, pour les extensions singulières, dont
+la branche git était `exp-singular` :
+
+```sh
+tournament/match.sh --sprt 0,10 --tc 5+0.05 --games 2000 --concurrency 6 \
+    --name1 singular --name2 v14 exp-singular v1.4
+```
+
+| essai | adversaire | parties | score | Elo | verdict |
+|-------|------------|--------:|------:|----:|---------|
+| historiques gardés d'un coup à l'autre | réseau 5 | 618 | +176 −118 =324 | +33 ± 19 | H1 |
+| historique des prises | historiques gardés | 2000 | +491 −465 =1044 | +5 ± 11 | non conclu |
+| extensions singulières | historiques gardés | 938 | +263 −199 =476 | +24 ± 16 | H1 |
+| table par paquets de 4 entrées, évaluation gardée, quiescence qui écrit | extensions singulières | 488 | +106 −154 =228 | −34 ± 23 | H0 |
+| borne souple adaptée à la recherche | extensions singulières | 439 | +116 −67 =256 | +39 ± 21 | H1 |
+
+Trois changements sont gardés (voir [Architecture](#architecture) et
+[Gestion du temps](#gestion-du-temps)). L'historique des prises notait
+chaque prise d'après la pièce qui prend, sa case d'arrivée et la pièce
+prise, pour mieux les trier : s'il rapporte quelque chose, c'est moins que
+ce que 2000 parties permettent de voir. La table de transposition par
+paquets de 4 entrées (une ligne de cache), qui gardait aussi l'évaluation
+statique de chaque position et recevait les résultats de la quiescence, a
+nettement perdu : ces écritures, bien plus nombreuses que celles de la
+recherche, chassent sans doute de la table des entrées plus précieuses. Une
+autre fois, chacune de ces trois idées pourra être essayée seule. Seules 2
+parties ont été perdues au temps, une de chaque côté, au tout début du
+match des historiques.
+
+Ces matchs ont révélé une erreur de `tournament/match.sh` : les sources de
+chaque révision, extraites par `git archive`, portent la date de son commit,
+et le dossier de compilation est commun à toutes les révisions. Cargo, qui
+juge d'après les dates qu'une compilation est à jour, pouvait alors
+reprendre l'exécutable d'une autre révision : les deux moteurs d'un match
+étaient le même programme. Les sources extraites sont désormais datées du
+moment de l'extraction, et le match alors en cours a été arrêté et rejoué.
+
+**La v1.4 contre la v1.3.** Une fois tous ses changements en place, la v1.4
+a joué un match de 600 parties contre la v1.3, sans SPRT, à 10 s plus 0,1 s
+par coup (début et fin de la sortie) :
+
+```text
+$ tournament/match.sh -g 600 -c 6 -t 10+0.1 v1.4 v1.3.0
+Referee:      fastchess
+Match:        v1.4 vs v1.3.0
+Games:        600 at 10+0.1, 6 at a time, hash 16 MB
+…
+Score of v1.4 vs v1.3.0: 354 - 44 - 202  [0.758] 600
+Elo difference: 198.66 +/- 23.94, LOS: 100.00 %, DrawRatio: 33.67 %
+Finished match
+Total Time: 00:36:57 (hours:minutes:seconds)
+…
+Games not ended on the board:
+    430 adjudication
+```
+
+**+354 −44 =202**, 75,8 % des points, environ +199 ± 24 Elo, sans aucune
+partie perdue au temps. C'est un peu moins que la somme des gains mesurés un
+par un (environ +115 pour le quatrième réseau, +26 pour le cinquième, puis
++33, +24 et +39 pour la recherche, soit +237) : chaque SPRT s'arrête dès
+qu'il conclut, ce qui surestime un peu les gains, et une partie des gains se
+recouvre.
+
 **Contre Stockfish.** Les matchs entre versions mesurent des écarts, pas une
 force. Pour situer la v1.0, elle a affronté Stockfish 19 bridé : avec l'option
 `UCI_LimitStrength`, Stockfish joue au niveau demandé par `UCI_Elo` (de 1320 à
@@ -1917,6 +2113,42 @@ que la v1.1. Cette fois, le gain sur l'échelle de Stockfish est proche de
 celui mesuré contre la version précédente (+174), alors que la v1.1 n'avait
 retrouvé qu'un quart du sien. Les 2 parties terminées au temps ont été
 perdues par Stockfish ; sans elles, Prime marque 51,8 % des points.
+
+La v1.4 a affronté Stockfish réglé à 3100 Elo, sur 600 parties cette fois,
+6 à la fois, arbitrées par fastchess (`d29cf21` est le dernier commit de la
+v1.4 qui touche à la recherche ou à l'évaluation) :
+
+```sh
+tournament/match.sh --games 600 --concurrency 6 --name1 prime-1.4 --name2 stockfish-3100 \
+    --option2 UCI_LimitStrength=true --option2 UCI_Elo=3100 \
+    d29cf21 /c/outils/stockfish/stockfish-windows-x86-64-universal.exe
+```
+
+```text
+Referee:      fastchess
+Match:        prime-1.4 vs stockfish-3100
+Games:        600 at 10+0.1, 6 at a time, hash 16 MB
+…
+UCI options:  stockfish-3100: UCI_LimitStrength=true UCI_Elo=3100
+…
+Score of prime-1.4 vs stockfish-3100: 88 - 284 - 228  [0.337] 600
+Elo difference: -117.81 +/- 22.34, LOS: 0.00 %, DrawRatio: 38.00 %
+Finished match
+Total Time: 00:53:53 (hours:minutes:seconds)
+…
+Games not ended on the board:
+    475 adjudication
+      3 time forfeit
+```
+
+**+88 −284 =228**, 33,7 % des points, un écart de −118 ± 22 Elo : la v1.4
+se situe vers 2980 sur cette échelle (de 2960 à 3005), environ 65 Elo de
+plus que la v1.2 et la v1.3. C'est à peu près le tiers des +199 mesurés
+contre la v1.3 : comme pour la v1.1, une bonne part du gain obtenu contre sa
+propre version précédente ne se retrouve pas contre un autre moteur. Les 3
+parties terminées au temps ont été perdues par Stockfish, dont deux dans les
+dernières minutes du match, pendant que d'autres programmes tournaient sur la
+machine ; sans elles, Prime marque 33,3 % des points.
 
 **Force des niveaux.** Chaque niveau mesuré a joué contre Stockfish 19
 bridé, réglé près de sa force supposée, à 10 s plus 0,1 s par coup, 7 parties
@@ -2216,6 +2448,48 @@ positions des générations précédentes, pourtant tirées de parties plus
 faibles, comptent donc beaucoup : c'est la quantité de données qui fait la
 force du réseau, plus que la force des parties.
 
+**Cinquième génération (v1.4).** Les parties du moteur doté du quatrième
+réseau contre lui-même ont donné 20 millions de nouvelles positions, en deux
+fois : la première production
+s'est arrêtée à 12,2 millions de positions (le programme qui la lançait a
+été fermé), et une seconde, avec une autre graine, a donné le reste. Les
+fichiers mis bout à bout, le cinquième réseau a appris sur toutes les
+positions, 70 millions en tout :
+
+```text
+$ prime datagen 20000000 v14-gen5.bin --seed 5
+20000000 positions, 8 threads, 5000 nodes per move, network evaluation, seed 5
+15694/20000000 positions, 180 games (white 32 %, draws 36 %, black 32 %), 1563 positions/s, 10 s, 3 h 33 min left
+…
+12228074/20000000 positions, 140314 games (white 36 %, draws 29 %, black 36 %), 2261 positions/s, 1 h 30 min, 57 min 17 s left
+
+$ mv v14-gen5.bin v14-gen5a.bin
+$ prime datagen 7769344 v14-gen5b.bin --seed 6
+7769344 positions, 8 threads, 5000 nodes per move, network evaluation, seed 6
+26299/7769344 positions, 314 games (white 36 %, draws 30 %, black 34 %), 2629 positions/s, 10 s, 49 min 04 s left
+…
+7769344/7769344 positions, 89470 games (white 35 %, draws 29 %, black 36 %), 2531 positions/s, 51 min 10 s
+
+$ cat v14-gen5a.bin v14-gen5b.bin > v14-gen5.bin
+$ cat v10-gen2.bin v12-gen3.bin v14-gen4.bin v14-gen5.bin > v14-gen2345.bin
+$ prime train v14-gen2345.bin v14-net5.nnue
+70000000 positions (white wins 36 %, draws 27 %, black wins 37 %)
+30 epochs, batches of 16384, learning rate 0.001, result weight 0.3, 8 threads, seed 0
+epoch   1/30  train loss 0.014040  validation loss 0.011787  lr 9.97e-4  33 s
+epoch   2/30  train loss 0.011502  validation loss 0.011268  lr 9.89e-4  1 min 07 s
+…
+epoch  29/30  train loss 0.010265  validation loss 0.010371  lr 1.27e-5  16 min 21 s
+epoch  30/30  train loss 0.010262  validation loss 0.010368  lr 1.00e-5  16 min 55 s
+Network saved to v14-net5.nnue
+```
+
+Le fichier de la première production compte 12 230 656 positions, un peu
+plus que sa dernière ligne affichée : la seconde a produit exactement le
+complément. Les parties du quatrième réseau finissent un peu plus souvent
+nulles (29 % contre 27 % pour la v1.3). Contre le quatrième réseau, le
+cinquième marque 53,7 % des points sur 916 parties, environ +26 Elo (voir
+[Tournois](#tournois)).
+
 **Intégration.** Le réseau est lu à la compilation : il suffit de le copier à
 sa place et de recompiler.
 
@@ -2250,6 +2524,10 @@ assertions de debug actives. Ils prennent quelques secondes et couvrent :
 - cas particuliers de génération (clouages, double échec, prise en passant
   découvrant le roi sur sa rangée, roque à travers une case attaquée, mat,
   pat, promotions), lecture FEN (formes invalides rejetées) et UCI ;
+  le générateur des seuls coups tactiques donne exactement les prises et
+  promotions en dame du générateur complet, dans le même ordre, et le test
+  d'existence d'un coup légal lui est conforme, sur les positions de
+  référence et au fil de parties aléatoires ;
 - **évaluation** : position initiale à 0, symétrie exacte terme par terme
   (sur 19 positions, une position et sa symétrique couleurs inversées ont des
   termes opposés), changement de signe avec le trait, phase de jeu, roi à
@@ -2329,12 +2607,16 @@ assertions de debug actives. Ils prennent quelques secondes et couvrent :
   terminée) ; limite de nœuds jamais dépassée, même quand elle tombe pendant
   une recherche qu'il faudrait reprendre (200 limites voisines essayées) ; profondeur interrompue retenue dès que son premier coup est
   cherché ; coup forcé joué tout de suite ; restriction des coups de la
-  racine ; budgets de temps de toutes les cadences ;
+  racine ; budgets de temps de toutes les cadences, borne souple qui
+  s'allonge quand le meilleur coup change ou que le score baisse ;
+  historiques gardés d'une recherche à l'autre, jusqu'à la partie
+  suivante ;
 - **recherche parallèle** : nombre de fils borné (de 1 à 256) ; à 2, 4 et 8
   fils, mats en un et en deux trouvés ; à 4 fils, plateau rendu intact et
   variante légale sur toutes les positions de référence, avec l'une et l'autre
   évaluation ; limites de profondeur, de nœuds (tous fils comptés) et de temps
-  respectées, arrêt sur ordre venu d'un autre fil ;
+  respectées, arrêt sur ordre venu d'un autre fil ; chaque fil garde ses
+  propres historiques d'une recherche à l'autre ;
 - **réseau de neurones** : entrées toutes distinctes et retournées d'un camp à
   l'autre ; fichier de réseau écrit puis relu à l'identique, fichiers
   invalides refusés (identifiant, version, taille, poids hors des bornes du
@@ -2368,7 +2650,11 @@ assertions de debug actives. Ils prennent quelques secondes et couvrent :
   gain ; recherche à une racine dans les tables (score des tables, coup qui
   garde le gain), gain annulé par la règle des 50 coups (presque nul, et
   gagné si la règle ne compte pas), tables consultées dans l'arbre après une
-  prise (6 pièces à la racine) ;
+  prise (6 pièces à la racine) ; en-têtes décodés dès l'ouverture des
+  tables, fichiers abîmés (taille inattendue, contenu invalide) écartés dès
+  l'ouverture avec la raison, mêmes résultats avec un cache réduit au
+  minimum ; le cache de pages rend les octets du fichier, respecte sa
+  capacité, et sert plusieurs fils à la fois ;
 - **livre d'ouvertures** : les 40 variantes sont légales, de 10 à 15 coups,
   sans doublon ; réponses aux principales ouvertures ; variante réservée à
   un camp ; transpositions ; tirages conformes aux poids ; aller-retour par
@@ -2398,7 +2684,8 @@ assertions de debug actives. Ils prennent quelques secondes et couvrent :
   si une recherche est en cours, `MultiPV`, `Skill Level`,
   `UCI_LimitStrength`, `UCI_Elo`, `OwnBook`, `Book File` avec un livre
   Polyglot temporaire, et `SyzygyPath` avec le score des tables et `tbhits`)
-  et `ucinewgame`, qui vide la table ; le livre, désactivé par défaut, ne
+  et `ucinewgame`, qui vide la table et les historiques ; le livre,
+  désactivé par défaut, ne
   répond qu'aux coups de partie ; un niveau faible cherche peu et n'annonce qu'une variante ;
   recherche à 4 fils, à profondeur fixe puis infinie, arrêtée par `stop` ;
 - **UCI de bout en bout** (`tests/uci.rs`) : le programme est lancé comme le
@@ -2542,7 +2829,7 @@ src/
 │   ├── fen.rs        lecture et écriture FEN, validation de la position
 │   └── makemove.rs   make_move / unmake_move, coup nul, échec donné par un coup avant de le jouer
 ├── moves.rs          Move (16 bits) et MoveList (tableau sur la pile)
-├── movegen.rs        génération des coups légaux
+├── movegen.rs        génération des coups légaux, des seuls coups tactiques (quiescence), test d'existence d'un coup légal
 ├── san.rs            notation algébrique (lecture et écriture)
 ├── perft.rs          perft, divide, positions de référence
 ├── eval/
@@ -2558,7 +2845,7 @@ src/
 │   ├── datagen.rs    génération des données : parties de Prime contre lui-même, arbitrage, écriture
 │   └── train.rs      entraînement en nombres flottants (Adam, lots calculés en parallèle), arrondi en entiers
 ├── search/
-│   ├── mod.rs        approfondissement itératif, fenêtres d'aspiration, alpha-bêta à fenêtre nulle, coup nul, réductions, élagages près de l'horizon, extension des échecs, quiescence, plusieurs variantes, tables de finales à la racine et dans l'arbre, limites et arrêt, fils de recherche (Lazy SMP)
+│   ├── mod.rs        approfondissement itératif, fenêtres d'aspiration, alpha-bêta à fenêtre nulle, coup nul, réductions, élagages près de l'horizon, extensions (échecs, coups singuliers), quiescence, plusieurs variantes, tables de finales à la racine et dans l'arbre, limites et arrêt, fils de recherche (Lazy SMP), historiques gardés d'un coup à l'autre
 │   ├── tt.rs         table de transposition, partagée entre les fils sans verrou
 │   ├── ordering.rs   tri des coups (coup de la table, MVV-LVA et SEE, killers, historique simple et des suites de coups)
 │   ├── see.rs        évaluation des échanges (SEE) : gain d'une prise une fois les reprises jouées
@@ -2575,7 +2862,7 @@ src/
 │   ├── polyglot.rs   format Polyglot : clés, coups, fichiers
 │   └── random.rs     les 781 nombres aléatoires de la spécification Polyglot
 ├── skill.rs          niveaux de force : profondeur bridée, coup tiré au sort parmi les meilleurs
-├── timeman.rs        gestion du temps : budget de chaque coup
+├── timeman.rs        gestion du temps : budget de chaque coup, borne souple adaptée à la recherche
 ├── clock.rs          horloge de la recherche : celle du système, ou celle de la page dans le navigateur
 ├── uci.rs            protocole UCI et ses options, recherche dans un fil d'exécution à part
 ├── play.rs           partie contre Prime pour la page web : commandes texte, réponses JSON
@@ -2655,11 +2942,18 @@ Quelques choix techniques :
   `31000 - n` : le moteur préfère le mat le plus rapide et, s'il est perdu,
   retarde le mat le plus possible. L'affichage UCI les convertit en coups
   (`mate 2`, `mate -1`).
-- **Mats vus jusqu'aux feuilles.** La quiescence génère tous les coups légaux
-  avant de ne garder que les prises : une feuille sans coup légal est reconnue
-  comme mat ou pat au lieu d'être évaluée. Sinon, un mat donné au dernier
-  demi-coup passerait inaperçu. La génération étant très rapide, le coût reste
-  modéré.
+- **Mats et pats vus jusqu'aux feuilles.** Une feuille sans coup légal est
+  reconnue comme mat ou pat au lieu d'être évaluée : sinon, un mat donné au
+  dernier demi-coup passerait inaperçu. En échec, la quiescence génère toutes
+  les parades, et une position sans parade est mat. Hors échec, elle ne
+  génère depuis la v1.4 que les prises et les promotions en dame, avec un
+  générateur qui ne produit pas les coups tranquilles et les donne dans le
+  même ordre que le générateur complet ; quand il n'y en a aucune, elle
+  vérifie qu'il reste un coup légal, ce qu'un coup sûr du roi ou la poussée
+  d'un pion non cloué prouve presque toujours sans tout générer. Sans coup
+  légal, la position est pat. Jusqu'à la v1.3, la quiescence générait tous
+  les coups légaux avant de ne garder que les prises : la recherche est
+  exactement la même (même signature du benchmark), environ 4 % plus rapide.
 - **Nulle dès la première répétition.** Dans l'arbre, une position déjà vue
   vaut nulle : si elle se répète une fois, elle peut se répéter encore. C'est
   la convention de la plupart des moteurs, plus simple et plus prudente que
@@ -2727,8 +3021,13 @@ Quelques choix techniques :
   par note d'historique. Une coupure à la profondeur d rapporte 16 d² au coup
   (plafonné à 1024), et retire autant aux coups tranquilles essayés avant lui
   sans succès ; la note est amortie à l'approche de ±16 384, si bien que les
-  coupures récentes comptent plus que les anciennes. Killers et historique
-  repartent de zéro à chaque recherche.
+  coupures récentes comptent plus que les anciennes. Les killers, propres à
+  chaque position, repartent de zéro à chaque recherche. Depuis la v1.4,
+  l'historique et celui des suites de coups se gardent au contraire d'un coup
+  à l'autre, comme la table de transposition : ce qu'ils ont appris vaut
+  encore quelques coups plus tard. Chaque fil de recherche garde les siens,
+  et `ucinewgame` comme `Clear Hash` les vident. Mesuré par un SPRT : environ
+  +33 Elo (voir [Tournois](#tournois)).
 - **Historique des suites de coups.** L'historique simple note un coup par
   camp et par cases de départ et d'arrivée, quelle que soit la position. Depuis
   la v1.1, un second historique tient une note par couple (coup précédent,
@@ -2812,6 +3111,23 @@ Quelques choix techniques :
   profond (« internal iterative reduction ») : sans coup à essayer d'abord, sa
   recherche serait chère et mal ordonnée, et l'itération suivante, qui
   trouvera un coup dans la table, ira plus loin.
+- **Extensions singulières.** Depuis la v1.4, à partir de la profondeur 8,
+  quand la table de transposition donne pour la position un coup et un score
+  s assez sûrs (une borne inférieure ou un score exact, cherchés au plus
+  3 demi-coups moins loin), Prime vérifie si ce coup est le seul bon : il
+  cherche tous les autres, à profondeur moitié moindre et avec une fenêtre
+  nulle, contre le seuil s − 2 × profondeur. Si aucun ne l'atteint, le coup de
+  la table est « singulier », presque forcé, et il est cherché un demi-coup
+  plus loin, comme un échec (dans la même limite). Si au contraire un autre
+  coup atteint ce seuil et que le seuil dépasse bêta, deux coups au moins
+  réfutent la ligne : le nœud est coupé sans plus chercher (« multi-cut »).
+  La recherche de vérification ne consulte pas la table pour couper, ni les
+  tables de finales, et ne fait ni coup nul, ni coupure de la position
+  d'après son évaluation (« reverse futility »), ni réduction faute de coup
+  dans la table ; elle n'écrit rien dans la table, où la position a déjà son
+  entrée. Le benchmark visite environ trois fois plus de nœuds qu'avant
+  elles (la recherche suit plus loin les lignes forcées), mais le SPRT
+  mesure environ +24 Elo (voir [Tournois](#tournois)).
 - **Échec annoncé avant le coup.** Les élagages, les réductions et
   l'extension doivent savoir si un coup donne échec avant de le jouer.
   `Board::gives_check` le déduit des attaques : échec direct de la pièce qui
@@ -2833,7 +3149,9 @@ Quelques choix techniques :
   environ +334 ± 93 Elo, à 10 s plus 0,1 s par coup), puis les fenêtres
   d'aspiration, les changements de profondeur et l'historique des suites
   contre ce premier lot (+201 −130 =202, environ +47 ± 23 Elo, à 5 s plus
-  0,05 s par coup).
+  0,05 s par coup). Depuis la v1.4, chaque nouveauté de la recherche est
+  mesurée seule, dans l'ordre où elle arrive, contre la version qui a gardé
+  les précédentes : trois sur cinq ont été gardées.
 - **Ouvertures tirées par le moteur.** Chacun des 8 demi-coups est tiré au
   hasard parmi les coups qu'une recherche à la profondeur 4 juge à moins de
   0,40 pion du meilleur : les ouvertures sont variées, sans coup absurde. La
@@ -3017,7 +3335,8 @@ Quelques choix techniques :
 | v1.0 | finitions : réseau de deuxième génération, force mesurée contre Stockfish, documentation relue, version publiable |
 | v1.1 | recherche affinée : élagages près de l'horizon, évaluation des échanges (SEE), fenêtres d'aspiration, extension des échecs, historique des suites de coups |
 | v1.2 | réseau de troisième génération, élagages essayés un par un, tables de finales Syzygy, livre d'ouvertures intégré et livres Polyglot, recherche à plusieurs variantes, niveaux de force, page pour jouer dans le navigateur |
-| **v1.3** | vitrine GitHub : intégration continue sous Linux, Windows et macOS, exécutables des trois systèmes construits par GitHub, page en ligne sur GitHub Pages, arbitre fastchess (**cette version**) |
+| v1.3 | vitrine GitHub : intégration continue sous Linux, Windows et macOS, exécutables des trois systèmes construits par GitHub, page en ligne sur GitHub Pages, arbitre fastchess |
+| **v1.4** | réseaux de quatrième et cinquième générations, historiques gardés d'un coup à l'autre, extensions singulières, temps adapté à la recherche, quiescence plus rapide, exécutables AVX2, tables de finales lues à la demande (**cette version**) |
 
 ## Licence
 
