@@ -562,8 +562,8 @@ s'affichent de la même façon sur tous les systèmes.
   avoir réfléchi le temps choisi.
 - **Régler** : dans l'onglet « Réglages », son camp (blancs, noirs ou au
   hasard), le niveau de Prime, de 0 à 20, avec sa force en points Elo, son
-  temps de réflexion par coup (de 0,5 à 10 s), son livre d'ouvertures et la
-  barre d'évaluation.
+  temps de réflexion par coup (de 0,5 à 10 s), son livre d'ouvertures, la
+  barre d'évaluation, les sons et l'échiquier (vert, bois ou bleu).
 - **Suivre** : pendant que Prime réfléchit, la page montre sa profondeur,
   son évaluation et sa vitesse ; ensuite, son coup et ce qu'il en pense. Une
   barre à gauche de l'échiquier montre son évaluation du point de vue des

@@ -78,6 +78,9 @@
 
   /* Joueurs, au-dessus et au-dessous de l'échiquier, alignés sur lui. */
   .play { --bar: 26px; --bar-gap: 8px; }
+  /* Échiquiers au choix (réglages) : vert par défaut, bois, bleu. */
+  .play[data-theme=wood] { --light: #eed7b1; --dark: #b3865c; }
+  .play[data-theme=blue] { --light: #e2e8ee; --dark: #7b96ae; }
   .play.no-eval { --bar: 0px; --bar-gap: 0px; }
   .card { display: flex; align-items: center; gap: 10px; min-height: 46px; padding-left: calc(var(--bar) + var(--bar-gap)); }
   .avatar { flex: none; display: grid; place-items: center; width: 40px; height: 40px; border-radius: 4px; background: var(--light); }
@@ -361,8 +364,17 @@
             <input type="radio" name="time" id="time-10000" value="10000"><label for="time-10000">10 s</label>
           </div>
         </div>
+        <div class="setting">
+          <div class="label"><span>Échiquier</span></div>
+          <div class="segmented" role="radiogroup" aria-label="Échiquier">
+            <input type="radio" name="theme" id="theme-green" value="green"><label for="theme-green">Vert</label>
+            <input type="radio" name="theme" id="theme-wood" value="wood"><label for="theme-wood">Bois</label>
+            <input type="radio" name="theme" id="theme-blue" value="blue"><label for="theme-blue">Bleu</label>
+          </div>
+        </div>
         <label class="switch"><span>Livre d'ouvertures</span><input type="checkbox" id="book"><span class="knob" aria-hidden="true"></span></label>
         <label class="switch"><span>Barre d'évaluation</span><input type="checkbox" id="show-eval"><span class="knob" aria-hidden="true"></span></label>
+        <label class="switch"><span>Sons</span><input type="checkbox" id="sound"><span class="knob" aria-hidden="true"></span></label>
       </div>
 
       <div class="controls">
@@ -477,7 +489,8 @@ const moverOf = (index) => (index % 2 === 0 ? 'white' : 'black');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
 // Réglages, gardés d'une visite à l'autre avec la partie en cours.
-const settings = { side: 'white', level: 10, time: 1000, book: true, evalbar: true };
+const settings = { side: 'white', level: 10, time: 1000, book: true, evalbar: true, sound: true, theme: 'green' };
+const THEMES = ['green', 'wood', 'blue'];
 
 const view = {
   engine: null,
@@ -594,6 +607,8 @@ function loadStorage() {
   if (TIMES.includes(saved.time)) settings.time = saved.time;
   if (typeof saved.book === 'boolean') settings.book = saved.book;
   if (typeof saved.evalbar === 'boolean') settings.evalbar = saved.evalbar;
+  if (typeof saved.sound === 'boolean') settings.sound = saved.sound;
+  if (THEMES.includes(saved.theme)) settings.theme = saved.theme;
   const game = data.game;
   if (game && ['white', 'black'].includes(game.player) && Array.isArray(game.uci)
       && game.uci.every((move) => /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(move))) {
@@ -872,6 +887,7 @@ function currentEval() {
 }
 
 function renderEval() {
+  $('play').dataset.theme = settings.theme;
   $('play').classList.toggle('no-eval', !settings.evalbar);
   const shown = currentEval();
   const flipped = view.orientation === 'black';
@@ -1006,6 +1022,92 @@ function renderControls() {
   if (view.fatal) $('overlay-text').textContent = `Prime ne peut pas démarrer${NBSP}: ${view.fatal}.`;
 }
 
+// ——— Sons ———
+
+// Les sons sont synthétisés (Web Audio), sans fichier. Le navigateur ne les
+// permet qu'après un geste du joueur : le contexte audio naît au premier.
+let audio = null;
+
+function unlockAudio() {
+  if (audio || typeof AudioContext !== 'function') return;
+  try {
+    audio = new AudioContext();
+  } catch {
+    audio = null;
+  }
+}
+document.addEventListener('pointerdown', unlockAudio, { capture: true });
+document.addEventListener('keydown', unlockAudio, { capture: true });
+
+// `kind` : move, capture, check, win, loss ou draw.
+function sound(kind) {
+  if (!settings.sound || !audio) return;
+  if (audio.state === 'suspended') audio.resume();
+  const now = audio.currentTime + 0.01;
+  // Un coup de bois : un bruit bref, filtré autour de `freq`.
+  const knock = (start, volume, freq) => {
+    const length = Math.floor(audio.sampleRate * 0.06);
+    const buffer = audio.createBuffer(1, length, audio.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let index = 0; index < length; index++) data[index] = (Math.random() * 2 - 1) * (1 - index / length) ** 4;
+    const source = audio.createBufferSource();
+    source.buffer = buffer;
+    const filter = audio.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = freq;
+    filter.Q.value = 1.4;
+    const gain = audio.createGain();
+    gain.gain.value = volume;
+    source.connect(filter).connect(gain).connect(audio.destination);
+    source.start(now + start);
+  };
+  // Une note, qui s'éteint en `duration` secondes.
+  const tone = (freq, start, duration, volume, type = 'sine') => {
+    const oscillator = audio.createOscillator();
+    const gain = audio.createGain();
+    oscillator.type = type;
+    oscillator.frequency.value = freq;
+    gain.gain.setValueAtTime(0.0001, now + start);
+    gain.gain.exponentialRampToValueAtTime(volume, now + start + 0.008);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + start + duration);
+    oscillator.connect(gain).connect(audio.destination);
+    oscillator.start(now + start);
+    oscillator.stop(now + start + duration + 0.05);
+  };
+  if (kind === 'move') {
+    knock(0, 1.6, 1500);
+    tone(190, 0, 0.07, 0.18);
+  } else if (kind === 'capture') {
+    knock(0, 1.8, 1100);
+    knock(0.05, 1.3, 1700);
+    tone(150, 0, 0.09, 0.2);
+  } else if (kind === 'check') {
+    knock(0, 1.6, 1500);
+    tone(880, 0.03, 0.22, 0.1, 'triangle');
+  } else {
+    const notes = { win: [523, 659, 784], loss: [494, 415, 330], draw: [523, 523, 523] }[kind];
+    notes.forEach((freq, index) => tone(freq, index * 0.13, 0.4, 0.12, 'triangle'));
+  }
+}
+
+// Le son d'un coup (`uci`, joué depuis `beforeFen`), d'après la position
+// et l'état de la partie qui en résultent.
+function moveSound(beforeFen, uci, state) {
+  if (state.status === 'checkmate') {
+    sound(other(state.turn) === view.player ? 'win' : 'loss');
+  } else if (state.status !== 'playing') {
+    sound('draw');
+  } else if (state.check) {
+    sound('check');
+  } else {
+    const pieces = parseBoard(beforeFen);
+    const from = uci.slice(0, 2);
+    const to = uci.slice(2, 4);
+    const enPassant = pieces[from] && pieces[from].type === 'p' && from[0] !== to[0];
+    sound(pieces[to] || enPassant ? 'capture' : 'move');
+  }
+}
+
 // ——— Animation des coups ———
 
 function animateMove(uci) {
@@ -1095,6 +1197,7 @@ async function primeMove(generation) {
   view.thinking = true;
   view.info = null;
   render();
+  const before = view.state.fen;
   const started = performance.now();
   try {
     const state = await send(`go ${settings.level} ${settings.time}`);
@@ -1117,6 +1220,7 @@ async function primeMove(generation) {
     view.state = state;
     render();
     animateMove(state.move);
+    moveSound(before, state.move, state);
     store();
   } catch (error) {
     if (generation === view.generation) fail(error);
@@ -1125,6 +1229,7 @@ async function primeMove(generation) {
 
 async function playMove(uci, animate) {
   const generation = view.generation;
+  const before = view.state.fen;
   view.selected = null;
   view.optimistic = applyLocal(currentPieces(), uci);
   view.optimisticMove = uci;
@@ -1137,6 +1242,7 @@ async function playMove(uci, animate) {
     view.optimisticMove = null;
     view.state = state;
     render();
+    moveSound(before, uci, state);
     store();
     primeIfItsTurn(generation);
   } catch (error) {
@@ -1422,6 +1528,21 @@ function bindControls() {
     settings.book = book.checked;
     store();
     if (view.state) send(`book ${settings.book ? 'on' : 'off'}`).catch(fail);
+  });
+  for (const input of document.querySelectorAll('input[name=theme]')) {
+    input.checked = input.value === settings.theme;
+    input.addEventListener('change', () => {
+      settings.theme = input.value;
+      store();
+      renderEval();
+    });
+  }
+  const soundInput = $('sound');
+  soundInput.checked = settings.sound;
+  soundInput.addEventListener('change', () => {
+    settings.sound = soundInput.checked;
+    store();
+    if (settings.sound) sound('move');
   });
   const showEval = $('show-eval');
   showEval.checked = settings.evalbar;
