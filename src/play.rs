@@ -118,7 +118,7 @@ impl Game {
         };
         self.moves.clear();
         self.sans.clear();
-        self.searcher.clear_hash();
+        self.searcher.clear();
         Ok(())
     }
 

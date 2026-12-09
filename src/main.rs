@@ -406,7 +406,7 @@ fn book_verify(args: &[String]) -> ExitCode {
             board.make_move(mv);
         }
         if ends_only {
-            searcher.clear_hash();
+            searcher.clear();
         }
         let end = searcher.search(&mut board, depth);
         let white = match board.side_to_move() {
@@ -617,7 +617,7 @@ fn bench_search(threads: usize) {
             .find(|position| position.name == name)
             .expect("position de référence connue");
         let mut board = Board::from_fen(position.fen).expect("FEN de référence valide");
-        searcher.clear_hash();
+        searcher.clear();
         let start = Instant::now();
         let result = searcher.search(&mut board, depth);
         let elapsed = start.elapsed();

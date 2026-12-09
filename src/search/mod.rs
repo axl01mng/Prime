@@ -60,8 +60,8 @@
 //!
 //! Avec plusieurs fils d'exécution ([`Searcher::set_threads`]), la recherche
 //! suit le schéma « Lazy SMP » : chaque fil cherche la même position par
-//! approfondissement itératif, avec ses propres coups killers, son propre
-//! historique et sa propre variante principale, et tous partagent la table de
+//! approfondissement itératif, avec ses propres coups killers, ses propres
+//! historiques et sa propre variante principale, et tous partagent la table de
 //! transposition. Le travail n'est pas réparti explicitement : un fil qui a
 //! fini de chercher une position y laisse son résultat, qu'un autre fil trouve
 //! dans la table au lieu de chercher la position à son tour. Les fils
@@ -542,11 +542,17 @@ impl fmt::Debug for Evaluator {
     }
 }
 
-/// Moteur de recherche. Il conserve sa table de transposition d'une recherche
-/// à l'autre ; les coups killers et l'historique repartent de zéro à chaque
-/// recherche.
+/// Moteur de recherche. Il conserve d'une recherche à l'autre sa table de
+/// transposition et, pour chaque fil, ses historiques (coups tranquilles et
+/// suites de coups) : au coup suivant d'une partie, l'ordre des coups profite
+/// de ce que les recherches précédentes ont appris. Les coups killers, liés
+/// au nombre de demi-coups depuis la racine, repartent de zéro à chaque
+/// recherche. [`Searcher::clear`] oublie tout, pour une nouvelle partie.
 pub struct Searcher {
     tt: TranspositionTable,
+    /// Historiques de chaque fil, gardés d'une recherche à l'autre (vides
+    /// avant la première recherche, ou après [`Searcher::clear`]).
+    histories: Vec<Histories>,
     /// Nombre de fils de recherche, fil principal compris.
     threads: usize,
     evaluator: Evaluator,
@@ -645,6 +651,7 @@ impl Searcher {
     pub fn with_hash_mb(mb: usize) -> Searcher {
         Searcher {
             tt: TranspositionTable::new(mb),
+            histories: Vec::new(),
             threads: 1,
             evaluator: Evaluator::embedded(),
             null_move_pruning: true,
@@ -677,9 +684,11 @@ impl Searcher {
         self.tt.len()
     }
 
-    /// Vide la table de transposition (nouvelle partie).
-    pub fn clear_hash(&mut self) {
+    /// Vide la table de transposition et oublie les historiques : nouvelle
+    /// partie (`ucinewgame`), ou option UCI `Clear Hash`.
+    pub fn clear(&mut self) {
         self.tt.clear();
+        self.histories.clear();
     }
 
     /// Fixe le nombre de fils de recherche, ramené entre 1 et
@@ -813,23 +822,54 @@ impl Searcher {
             tb_hits: NodeCounter(AtomicU64::new(root_tb_hits)),
             start,
         };
+        // Chaque fil reprend les historiques qu'il avait à la recherche
+        // précédente (des historiques vides pour un fil de plus), et les rend
+        // à la fin.
+        let mut histories = std::mem::take(&mut self.histories);
+        histories.resize_with(threads, Histories::new);
+        let mut histories = histories.into_iter();
+        let main_histories = histories.next().expect("au moins un fil");
         if threads == 1 {
-            return Worker::new(&shared, 0).iterate(board, interruptible, report);
+            let mut worker = Worker::new(&shared, 0, main_histories);
+            let result = worker.iterate(board, interruptible, report);
+            self.histories.push(worker.into_histories());
+            return result;
         }
-        thread::scope(|scope| {
-            for index in 1..threads {
-                let mut board = board.clone();
-                let shared = &shared;
-                // Si le système refuse un fil de plus, la recherche se fait
-                // simplement avec moins de fils.
-                let _ = thread::Builder::new()
-                    .name(format!("search helper {index}"))
-                    .spawn_scoped(scope, move || Worker::new(shared, index).help(&mut board));
-            }
-            let result = Worker::new(&shared, 0).iterate(board, interruptible, report);
+        let (result, histories) = thread::scope(|scope| {
+            let helpers: Vec<_> = (1..threads)
+                .zip(histories)
+                .filter_map(|(index, histories)| {
+                    let mut board = board.clone();
+                    let shared = &shared;
+                    // Si le système refuse un fil de plus, la recherche se
+                    // fait simplement avec moins de fils.
+                    thread::Builder::new()
+                        .name(format!("search helper {index}"))
+                        .spawn_scoped(scope, move || {
+                            let mut worker = Worker::new(shared, index, histories);
+                            worker.help(&mut board);
+                            worker.into_histories()
+                        })
+                        .ok()
+                })
+                .collect();
+            let mut worker = Worker::new(&shared, 0, main_histories);
+            let result = worker.iterate(board, interruptible, report);
             shared.abort.store(true, Ordering::Relaxed);
-            result
-        })
+            let mut histories = vec![worker.into_histories()];
+            for helper in helpers {
+                // Un fil qui a paniqué fait paniquer la recherche, comme si
+                // la portée l'avait attendu elle-même.
+                histories.push(
+                    helper
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                );
+            }
+            (result, histories)
+        });
+        self.histories = histories;
+        result
     }
 }
 
@@ -847,6 +887,22 @@ fn root_moves(board: &Board, limits: &Limits) -> MoveList {
         legal
     } else {
         moves
+    }
+}
+
+/// Historiques d'un fil de recherche, gardés d'une recherche à l'autre (voir
+/// [`Searcher`]).
+struct Histories {
+    history: History,
+    continuation: ContinuationHistory,
+}
+
+impl Histories {
+    fn new() -> Histories {
+        Histories {
+            history: History::new(),
+            continuation: ContinuationHistory::new(),
+        }
     }
 }
 
@@ -892,7 +948,7 @@ struct Shared<'a> {
 }
 
 /// Recherche menée par un fil : chaque fil a sa variante principale, ses
-/// coups killers, son historique et ses compteurs.
+/// coups killers, ses historiques et ses compteurs.
 struct Worker<'a> {
     shared: &'a Shared<'a>,
     tt: &'a TranspositionTable,
@@ -946,10 +1002,11 @@ struct Worker<'a> {
 }
 
 impl<'a> Worker<'a> {
-    /// Fil `index` (0 pour le fil principal) d'une recherche. Seul le fil
-    /// principal tient compte des limites de nœuds et de temps ; les fils
-    /// auxiliaires s'arrêtent avec lui, ou sur ordre d'arrêt.
-    fn new(shared: &'a Shared<'a>, index: usize) -> Worker<'a> {
+    /// Fil `index` (0 pour le fil principal) d'une recherche, avec les
+    /// historiques `histories`. Seul le fil principal tient compte des
+    /// limites de nœuds et de temps ; les fils auxiliaires s'arrêtent avec
+    /// lui, ou sur ordre d'arrêt.
+    fn new(shared: &'a Shared<'a>, index: usize, histories: Histories) -> Worker<'a> {
         let main = index == 0;
         Worker {
             shared,
@@ -958,7 +1015,7 @@ impl<'a> Worker<'a> {
             index,
             pv: Box::new(PvTable::new()),
             killers: Killers::new(),
-            history: History::new(),
+            history: histories.history,
             nnue: match shared.evaluator {
                 Evaluator::Classic => None,
                 Evaluator::Network(net) => Some(NnueStack::new(net)),
@@ -967,7 +1024,7 @@ impl<'a> Worker<'a> {
             late_move_reductions: shared.late_move_reductions,
             forward_pruning: shared.forward_pruning,
             extensions: shared.extensions,
-            continuation: ContinuationHistory::new(),
+            continuation: histories.continuation,
             evals: [NO_EVAL; MAX_PLY],
             played: [None; MAX_PLY],
             root_depth: 0,
@@ -989,6 +1046,14 @@ impl<'a> Worker<'a> {
                 _ => None,
             },
             helper_nodes: 0,
+        }
+    }
+
+    /// Les historiques du fil, à garder pour la recherche suivante.
+    fn into_histories(self) -> Histories {
+        Histories {
+            history: self.history,
+            continuation: self.continuation,
         }
     }
 

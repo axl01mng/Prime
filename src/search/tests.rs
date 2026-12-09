@@ -311,11 +311,42 @@ fn the_transposition_table_remembers_previous_searches() {
         second.nodes
     );
     // Une table vidée oublie tout.
-    searcher.clear_hash();
+    searcher.clear();
     assert_eq!(
         searcher.search(&mut Board::startpos(), 8).nodes,
         first.nodes
     );
+}
+
+#[test]
+fn histories_are_kept_until_the_next_game() {
+    // Après 1.e4, la recherche profite des historiques de la recherche
+    // faite avant le coup, même sans la table de transposition.
+    let mut after_e4 = Board::startpos();
+    play(&mut after_e4, "e2e4");
+    let fresh = classic().search(&mut after_e4.clone(), 8);
+    let mut searcher = classic();
+    searcher.search(&mut Board::startpos(), 8);
+    searcher.tt.clear();
+    let kept = searcher.search(&mut after_e4.clone(), 8);
+    assert_ne!(kept.nodes, fresh.nodes);
+    // Une nouvelle partie les oublie, avec la table.
+    searcher.search(&mut Board::startpos(), 8);
+    searcher.clear();
+    assert_eq!(searcher.search(&mut after_e4.clone(), 8).nodes, fresh.nodes);
+}
+
+#[test]
+fn each_thread_keeps_its_histories() {
+    let mut searcher = classic();
+    searcher.set_threads(3);
+    searcher.search(&mut Board::startpos(), 6);
+    assert_eq!(searcher.histories.len(), 3);
+    searcher.set_threads(1);
+    searcher.search(&mut Board::startpos(), 6);
+    assert_eq!(searcher.histories.len(), 1);
+    searcher.clear();
+    assert!(searcher.histories.is_empty());
 }
 
 // --- Élagages sélectifs : coup nul et réduction des coups tardifs ------

@@ -246,7 +246,7 @@ fn play_game(
     }
 
     // Chaque partie repart d'une table vide : elle ne dépend que du tirage.
-    searcher.clear_hash();
+    searcher.clear();
     let limits = Limits {
         nodes: Some(settings.nodes),
         ..Limits::default()

@@ -610,7 +610,7 @@ impl<W: Write + Send + 'static> UciEngine<W> {
             }
         }
         if self.clear_hash_pending {
-            searcher.clear_hash();
+            searcher.clear();
             self.clear_hash_pending = false;
         }
         if let Some(err) = error {
