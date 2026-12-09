@@ -452,9 +452,10 @@ propre version précédente ne se retrouve qu'en partie contre un autre moteur.
   (voir [Livre d'ouvertures](#livre-douvertures)).
 - **Page refaite** : la page pour jouer dans le navigateur prend l'allure
   des sites d'échecs en ligne (thème sombre, échiquier vert et crème,
-  panneau à onglets), et ses pièces sont dessinées dans la page (SVG) au
-  lieu d'être des caractères Unicode : elles ne dépendent plus des polices
-  du système (voir [Jouer dans le navigateur](#jouer-dans-le-navigateur)).
+  panneau à onglets), et ses pièces sont celles de Colin M. L. Burnett, en
+  SVG dans la page, au lieu de caractères Unicode : elles ne dépendent plus
+  des polices du système (voir
+  [Jouer dans le navigateur](#jouer-dans-le-navigateur)).
 - **Signature vérifiée** : l'intégration continue compare la signature du
   benchmark de recherche à celle du dépôt sur les trois systèmes
   (16 131 533 nœuds en v1.4).
@@ -551,8 +552,9 @@ Edge, Firefox, Safari), sur ordinateur comme sur téléphone. Elle est en ligne
 depuis le disque : pas de serveur, pas d'installation. Le moteur y est le
 même que dans l'exécutable, compilé en WebAssembly ; il calcule sur la
 machine du joueur, et rien n'est envoyé nulle part, même depuis la page en
-ligne. Les pièces sont dessinées dans la page (SVG) : elles s'affichent de la
-même façon sur tous les systèmes.
+ligne. Les pièces sont celles de Colin M. L. Burnett, le jeu de Wikipédia et
+de Lichess (voir [Licence](#licence)), en SVG dans la page : elles
+s'affichent de la même façon sur tous les systèmes.
 
 - **Jouer** : un coup se joue en cliquant sur la pièce puis sur sa case
   d'arrivée (les coups possibles sont marqués), en la faisant glisser, ou au
@@ -3355,5 +3357,11 @@ complet est dans le fichier [`LICENSE`](LICENSE).
 Le lecteur de tables Syzygy est une réécriture en Rust de celui de Stockfish
 (`tbprobe.cpp`, d'après le code de Ronald de Man), distribué sous la même
 licence.
+
+Les pièces de la page pour le navigateur sont celles de
+[Colin M. L. Burnett](https://en.wikipedia.org/wiki/User:Cburnett), sous
+licence GPL version 2 ou ultérieure, telles que les distribue Lichess
+(`public/piece/cburnett` dans
+[lichess-org/lila](https://github.com/lichess-org/lila)).
 
 Copyright © 2026 Axel Besombes
