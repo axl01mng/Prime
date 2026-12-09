@@ -148,6 +148,7 @@ use crate::movegen::{generate_legal_moves, generate_tactical_moves, has_legal_mo
 use crate::moves::{Move, MoveList};
 use crate::nnue::{self, Network, NnueStack};
 use crate::syzygy::{Tablebases, MAX_DTZ};
+use crate::timeman;
 use ordering::{
     is_tactical, ContinuationHistory, History, HistoryView, Killers, MovePicker, PieceTo,
     NO_KILLERS,
@@ -355,6 +356,10 @@ pub struct Limits {
     pub soft_time: Option<Duration>,
     /// Passé ce délai, la profondeur en cours est interrompue.
     pub hard_time: Option<Duration>,
+    /// La borne souple s'adapte à la stabilité du meilleur coup et aux
+    /// baisses de score (voir [`crate::timeman::soft_scale`]), sans jamais
+    /// dépasser la borne ferme : vrai pour un budget tiré de la pendule.
+    pub adaptive_time: bool,
     /// Coups à examiner à la racine ; vide (ou sans aucun coup légal) : tous.
     pub search_moves: Vec<Move>,
     /// Nombre de variantes à chercher, chacune avec un premier coup
@@ -1085,6 +1090,8 @@ impl<'a> Worker<'a> {
 
         let mut lines: Vec<PvLine> = Vec::new();
         let mut best: Option<SearchResult> = None;
+        // Profondeurs achevées de suite avec le même meilleur coup.
+        let mut stability = 0;
         for depth in 1..=max_depth {
             self.interruptible = interruptible && depth > 1;
             lines = self.search_lines(board, depth, count, &lines);
@@ -1113,9 +1120,29 @@ impl<'a> Worker<'a> {
                 result.best_move.is_none() || lines.iter().all(|line| is_mate_score(line.score));
             // Un seul coup légal : inutile de consommer le temps de la pendule.
             let forced = self.shared.root_moves.len() == 1 && limits.soft_time.is_some();
-            let out_of_time = limits
-                .soft_time
-                .is_some_and(|soft| self.shared.start.elapsed() >= soft);
+            // Borne souple, adaptée à la recherche avec une pendule.
+            let previous = best.as_ref();
+            if previous.is_some_and(|previous| previous.best_move == result.best_move) {
+                stability += 1;
+            } else {
+                stability = 0;
+            }
+            let soft = limits.soft_time.map(|soft| {
+                if !limits.adaptive_time {
+                    return soft;
+                }
+                let drop = match previous {
+                    Some(previous)
+                        if !is_decisive(previous.score) && !is_decisive(result.score) =>
+                    {
+                        previous.score - result.score
+                    }
+                    _ => 0,
+                };
+                let soft = soft.mul_f64(timeman::soft_scale(stability, drop));
+                limits.hard_time.map_or(soft, |hard| soft.min(hard))
+            });
+            let out_of_time = soft.is_some_and(|soft| self.shared.start.elapsed() >= soft);
             best = Some(result);
             if interrupted || settled || forced || out_of_time {
                 break;

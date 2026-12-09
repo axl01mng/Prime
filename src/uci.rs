@@ -766,6 +766,7 @@ impl<W: Write + Send + 'static> UciEngine<W> {
         };
         limits.soft_time = budget.map(|budget| budget.soft);
         limits.hard_time = budget.map(|budget| budget.hard);
+        limits.adaptive_time = budget.is_some_and(|budget| budget.adaptive);
 
         for text in &go.search_moves {
             match self.board.parse_uci_move(text) {
