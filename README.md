@@ -451,10 +451,10 @@ propre version précédente ne se retrouve qu'en partie contre un autre moteur.
   avec les noirs, soit neuf variantes réservées aux blancs au lieu de quatre
   (voir [Livre d'ouvertures](#livre-douvertures)).
 - **Page refaite** : la page pour jouer dans le navigateur prend l'allure
-  des sites d'échecs en ligne (thème sombre, échiquier vert et crème,
-  panneau à onglets), et ses pièces sont celles de Colin M. L. Burnett, en
-  SVG dans la page, au lieu de caractères Unicode : elles ne dépendent plus
-  des polices du système (voir
+  des sites d'échecs en ligne (thème sombre, échiquier vert et crème, barre
+  d'évaluation, panneau à onglets), et ses pièces sont celles de Colin M. L.
+  Burnett, en SVG dans la page, au lieu de caractères Unicode : elles ne
+  dépendent plus des polices du système (voir
   [Jouer dans le navigateur](#jouer-dans-le-navigateur)).
 - **Signature vérifiée** : l'intégration continue compare la signature du
   benchmark de recherche à celle du dépôt sur les trois systèmes
@@ -562,11 +562,15 @@ s'affichent de la même façon sur tous les systèmes.
   avoir réfléchi le temps choisi.
 - **Régler** : dans l'onglet « Réglages », son camp (blancs, noirs ou au
   hasard), le niveau de Prime, de 0 à 20, avec sa force en points Elo, son
-  temps de réflexion par coup (de 0,5 à 10 s) et son livre d'ouvertures.
+  temps de réflexion par coup (de 0,5 à 10 s), son livre d'ouvertures et la
+  barre d'évaluation.
 - **Suivre** : pendant que Prime réfléchit, la page montre sa profondeur,
-  son évaluation et sa vitesse ; ensuite, son coup et ce qu'il en pense. Les
-  coups joués s'affichent en notation figurine, l'avance matérielle à côté
-  de chaque camp.
+  son évaluation et sa vitesse ; ensuite, son coup et ce qu'il en pense. Une
+  barre à gauche de l'échiquier montre son évaluation du point de vue des
+  blancs : elle bouge pendant sa réflexion, garde ensuite sa dernière
+  évaluation, et donne le résultat en fin de partie. Les coups joués
+  s'affichent en notation figurine, l'avance matérielle à côté de chaque
+  camp.
 - **Revenir en arrière** : « Reprendre » annule le dernier coup du joueur
   (et la réponse de Prime), même pendant la réflexion de Prime, qui
   s'interrompt.

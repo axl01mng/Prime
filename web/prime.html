@@ -69,15 +69,17 @@
     display: grid;
     gap: 6px;
     width: 100%;
-    max-width: min(720px, calc(100vh - 180px));
-    max-width: min(720px, calc(100svh - 180px));
+    max-width: min(754px, calc(100vh - 146px));
+    max-width: min(754px, calc(100svh - 146px));
     min-width: 280px;
     justify-self: center;
     align-self: start;
   }
 
-  /* Joueurs, au-dessus et au-dessous de l'échiquier. */
-  .card { display: flex; align-items: center; gap: 10px; min-height: 46px; }
+  /* Joueurs, au-dessus et au-dessous de l'échiquier, alignés sur lui. */
+  .play { --bar: 26px; --bar-gap: 8px; }
+  .play.no-eval { --bar: 0px; --bar-gap: 0px; }
+  .card { display: flex; align-items: center; gap: 10px; min-height: 46px; padding-left: calc(var(--bar) + var(--bar-gap)); }
   .avatar { flex: none; display: grid; place-items: center; width: 40px; height: 40px; border-radius: 4px; background: var(--light); }
   .avatar .piece { width: 32px; height: 32px; }
   .names { display: flex; flex-direction: column; justify-content: center; min-width: 0; min-height: 40px; }
@@ -93,6 +95,20 @@
   .card.thinking .avatar { animation: ring 1.2s ease-in-out infinite; }
   .card.thinking .who::after { content: "réfléchit…"; margin-left: 8px; color: var(--accent-hover); font-size: .82rem; font-weight: 650; }
   @keyframes ring { 0%, 100% { box-shadow: 0 0 0 2px var(--accent); } 50% { box-shadow: 0 0 0 5px var(--accent-soft); } }
+
+  /* Barre d'évaluation, à gauche de l'échiquier : la part des blancs. */
+  .board-row { display: flex; gap: var(--bar-gap); }
+  .board-row .board-wrap { flex: 1 1 auto; min-width: 0; }
+  .evalbar { position: relative; flex: none; width: var(--bar); overflow: hidden; border-radius: 4px; background: #403d39; }
+  .play.no-eval .evalbar { display: none; }
+  .evalbar::after { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 1px; background: rgba(140, 136, 128, .55); }
+  .evalbar-fill { position: absolute; left: 0; right: 0; bottom: 0; height: 50%; background: #f2f0ea; transition: height .45s ease; }
+  .evalbar.flipped .evalbar-fill { top: 0; bottom: auto; }
+  .evalbar-text { position: absolute; left: 0; right: 0; z-index: 1; font: 800 .62rem/1 system-ui, sans-serif; letter-spacing: -.02em; text-align: center; font-variant-numeric: tabular-nums; }
+  .evalbar-text.at-bottom { bottom: 6px; }
+  .evalbar-text.at-top { top: 6px; }
+  .evalbar-text.on-white { color: #403d39; }
+  .evalbar-text.on-black { color: #f2f0ea; }
 
   /* Échiquier. */
   .board-wrap { position: relative; border-radius: 4px; box-shadow: 0 6px 18px rgba(0, 0, 0, .35); }
@@ -257,11 +273,14 @@
     .moves { flex: none; min-height: 90px; max-height: 240px; }
   }
   @media (max-width: 560px) {
+    .play { --bar: 16px; --bar-gap: 6px; }
+    .evalbar-text { font-size: .5rem; }
     .app { padding: 8px 10px 18px; }
     .tagline { display: none; }
   }
   @media (prefers-reduced-motion: reduce) {
     .card.thinking .avatar, .status-box.busy::after { animation: none; }
+    .evalbar-fill { transition: none; }
     .card.thinking .avatar { box-shadow: 0 0 0 2px var(--accent); }
     .knob, .knob::after { transition: none; }
   }
@@ -279,15 +298,21 @@
   </header>
 
   <main class="layout">
-    <section class="play" aria-label="Partie">
+    <section class="play" id="play" aria-label="Partie">
       <div class="card" id="card-top"><span class="avatar"></span><span class="names"><span class="line"><span class="who"></span><span class="sub"></span></span><span class="material"></span></span></div>
-      <div class="board-wrap">
-        <div class="board" id="board" role="group" aria-label="Échiquier"></div>
-        <div class="overlay" id="overlay"><div class="overlay-card" id="overlay-text">Chargement de Prime…</div></div>
-        <div class="overlay" id="promotion" hidden>
-          <div class="overlay-card promotion-card" role="dialog" aria-label="Promotion">
-            <p>Promouvoir le pion en</p>
-            <div class="choices" id="choices"></div>
+      <div class="board-row">
+        <div class="evalbar" id="evalbar" role="img" aria-label="Évaluation de Prime">
+          <div class="evalbar-fill" id="evalbar-fill"></div>
+          <span class="evalbar-text" id="evalbar-text" aria-hidden="true"></span>
+        </div>
+        <div class="board-wrap">
+          <div class="board" id="board" role="group" aria-label="Échiquier"></div>
+          <div class="overlay" id="overlay"><div class="overlay-card" id="overlay-text">Chargement de Prime…</div></div>
+          <div class="overlay" id="promotion" hidden>
+            <div class="overlay-card promotion-card" role="dialog" aria-label="Promotion">
+              <p>Promouvoir le pion en</p>
+              <div class="choices" id="choices"></div>
+            </div>
           </div>
         </div>
       </div>
@@ -337,6 +362,7 @@
           </div>
         </div>
         <label class="switch"><span>Livre d'ouvertures</span><input type="checkbox" id="book"><span class="knob" aria-hidden="true"></span></label>
+        <label class="switch"><span>Barre d'évaluation</span><input type="checkbox" id="show-eval"><span class="knob" aria-hidden="true"></span></label>
       </div>
 
       <div class="controls">
@@ -451,7 +477,7 @@ const moverOf = (index) => (index % 2 === 0 ? 'white' : 'black');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
 // Réglages, gardés d'une visite à l'autre avec la partie en cours.
-const settings = { side: 'white', level: 10, time: 1000, book: true };
+const settings = { side: 'white', level: 10, time: 1000, book: true, evalbar: true };
 
 const view = {
   engine: null,
@@ -465,6 +491,7 @@ const view = {
   generation: 0,     // change à chaque nouvelle partie ou reprise : les réponses d'avant sont ignorées
   info: null,        // dernière ligne info de la recherche en cours
   lastPrime: null,   // dernier coup de Prime
+  evals: new Map(),  // évaluations de Prime à ses coups, du point de vue des blancs, par nombre de demi-coups joués
   optimistic: null,  // position affichée en attendant la réponse au coup du joueur
   optimisticMove: null,
   fatal: null,       // le moteur n'a pas pu démarrer
@@ -566,16 +593,20 @@ function loadStorage() {
   if (Number.isInteger(saved.level) && saved.level >= 0 && saved.level <= 20) settings.level = saved.level;
   if (TIMES.includes(saved.time)) settings.time = saved.time;
   if (typeof saved.book === 'boolean') settings.book = saved.book;
+  if (typeof saved.evalbar === 'boolean') settings.evalbar = saved.evalbar;
   const game = data.game;
   if (game && ['white', 'black'].includes(game.player) && Array.isArray(game.uci)
       && game.uci.every((move) => /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(move))) {
-    savedGame = game;
+    const evals = Array.isArray(game.evals) ? game.evals.filter((entry) => Array.isArray(entry)
+      && Number.isInteger(entry[0]) && Array.isArray(entry[1])
+      && ['cp', 'mate'].includes(entry[1][0]) && Number.isInteger(entry[1][1])) : [];
+    savedGame = { player: game.player, uci: game.uci, evals };
   }
 }
 
 function store() {
   try {
-    const game = view.state ? { player: view.player, uci: view.state.uci } : null;
+    const game = view.state ? { player: view.player, uci: view.state.uci, evals: [...view.evals] } : null;
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ settings, game }));
   } catch {
     // Stockage refusé : la partie ne survivra pas à un rechargement.
@@ -691,6 +722,7 @@ function pieceSvg(piece) {
 function render() {
   renderBoard();
   renderCards();
+  renderEval();
   renderStatus();
   renderMoves();
   renderControls();
@@ -795,6 +827,62 @@ function onInfo(line) {
     nps: nps ? Number(nps[1]) : null,
   };
   renderStatus();
+  renderEval();
+}
+
+// Évaluation à montrer : celle de la recherche en cours, sinon celle du
+// dernier coup de Prime (point de vue des blancs), ou le résultat.
+function currentEval() {
+  const state = view.state;
+  if (!state || state.status !== 'playing') {
+    if (state && state.status === 'checkmate') {
+      const white = state.turn === 'black';
+      return { share: white ? 1 : 0, text: white ? '1-0' : '0-1', label: `mat, ${white ? 'les blancs' : 'les noirs'} gagnent` };
+    }
+    return state ? { share: 0.5, text: '½-½', label: 'partie nulle' } : { share: 0.5, text: '', label: 'égalité' };
+  }
+  let score = null;
+  if (view.thinking && view.info && view.info.score) {
+    const [kind, value] = view.info.score;
+    score = [kind, other(view.player) === 'white' ? value : -value];
+  } else {
+    let latest = -1;
+    for (const [ply, entry] of view.evals) {
+      if (ply <= state.uci.length && ply > latest) {
+        latest = ply;
+        score = entry;
+      }
+    }
+  }
+  const [kind, value] = score || ['cp', 0];
+  if (kind === 'mate') {
+    const side = value > 0 ? 'les blancs' : 'les noirs';
+    return { share: value > 0 ? 1 : 0, text: `M${Math.abs(value)}`, label: `mat en ${Math.abs(value)} pour ${side}` };
+  }
+  // Part des blancs : leurs chances de gain selon l'échelle Elo (4 pions
+  // d'avance remplissent 91 % de la barre), sans jamais la remplir.
+  const share = Math.min(0.97, Math.max(0.03, 1 / (1 + 10 ** (-value / 400))));
+  const pawns = Math.abs(value) / 100;
+  const sign = value > 0 ? '+' : value < 0 ? '−' : '';
+  return {
+    share,
+    text: (pawns < 9.95 ? pawns.toFixed(1) : pawns.toFixed(0)).replace('.', ','),
+    label: `${sign}${pawns.toFixed(2).replace('.', ',')} pour les blancs`,
+  };
+}
+
+function renderEval() {
+  $('play').classList.toggle('no-eval', !settings.evalbar);
+  const shown = currentEval();
+  const flipped = view.orientation === 'black';
+  const whiteAhead = shown.share >= 0.5;
+  $('evalbar').classList.toggle('flipped', flipped);
+  $('evalbar').setAttribute('aria-label', `Évaluation de Prime : ${shown.label}`);
+  $('evalbar-fill').style.height = `${shown.share * 100}%`;
+  const text = $('evalbar-text');
+  text.textContent = shown.text;
+  // Le chiffre se lit du côté du camp qui mène.
+  text.className = `evalbar-text ${whiteAhead !== flipped ? 'at-bottom' : 'at-top'} ${whiteAhead ? 'on-white' : 'on-black'}`;
 }
 
 function renderStatus() {
@@ -970,6 +1058,7 @@ async function newGame() {
   view.selected = null;
   view.lastPrime = null;
   view.info = null;
+  view.evals = new Map();
   view.optimistic = null;
   view.optimisticMove = null;
   const state = await reset();
@@ -987,6 +1076,7 @@ async function resume(game) {
   view.player = game.player;
   view.sideAtStart = settings.side;
   view.orientation = game.player;
+  view.evals = new Map(game.evals || []);
   let state = await reset();
   for (const move of game.uci) state = await send(`play ${move}`);
   if (generation !== view.generation) return;
@@ -1019,6 +1109,11 @@ async function primeMove(generation) {
       score: state.score,
       color: other(state.turn),
     };
+    if (!state.from_book && state.score) {
+      const [kind, value] = state.score.split(' ');
+      const white = other(state.turn) === 'white';
+      view.evals.set(state.uci.length, [kind, white ? Number(value) : -Number(value)]);
+    }
     view.state = state;
     render();
     animateMove(state.move);
@@ -1103,6 +1198,9 @@ async function undo() {
   view.selected = null;
   view.lastPrime = null;
   view.info = null;
+  for (const ply of [...view.evals.keys()]) {
+    if (ply > keep) view.evals.delete(ply);
+  }
   $('promotion').hidden = true;
   let state;
   if (view.thinking || view.engine.broken) {
@@ -1324,6 +1422,13 @@ function bindControls() {
     settings.book = book.checked;
     store();
     if (view.state) send(`book ${settings.book ? 'on' : 'off'}`).catch(fail);
+  });
+  const showEval = $('show-eval');
+  showEval.checked = settings.evalbar;
+  showEval.addEventListener('change', () => {
+    settings.evalbar = showEval.checked;
+    store();
+    renderEval();
   });
   for (const name of ['game', 'settings']) {
     $(`tab-${name}`).addEventListener('click', () => showTab(name));
