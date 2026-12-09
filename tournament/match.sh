@@ -208,6 +208,12 @@ resolve_engine() {
             rm -rf "$src"
             mkdir -p "$src"
             git -C "$repo" archive "$commit" | tar -x -C "$src"
+            # git archive date les fichiers de l'heure du commit. Toutes les
+            # révisions se compilent dans le même dossier : les sources d'un
+            # commit plus ancien que la compilation précédente sembleraient à
+            # jour à cargo, qui rendrait l'exécutable de l'autre révision. Les
+            # sources sont donc datées de maintenant.
+            find "$src" -type f -exec touch {} +
             cargo build --release --manifest-path "$src/Cargo.toml" --target-dir "$cache/build"
             cp "$cache/build/release/prime$exe" "$engine_bin"
             rm -rf "$src"
