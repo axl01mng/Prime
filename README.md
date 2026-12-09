@@ -450,10 +450,11 @@ propre version précédente ne se retrouve qu'en partie contre un autre moteur.
   sur un avantage d'un pion ou plus pour les blancs ; Prime ne les joue plus
   avec les noirs, soit neuf variantes réservées aux blancs au lieu de quatre
   (voir [Livre d'ouvertures](#livre-douvertures)).
-- **Page refaite** : la page pour jouer dans le navigateur a une nouvelle
-  présentation, et ses pièces sont dessinées dans la page (SVG) au lieu
-  d'être des caractères Unicode : elles ne dépendent plus des polices du
-  système (voir [Jouer dans le navigateur](#jouer-dans-le-navigateur)).
+- **Page refaite** : la page pour jouer dans le navigateur prend l'allure
+  des sites d'échecs en ligne (thème sombre, échiquier vert et crème,
+  panneau à onglets), et ses pièces sont dessinées dans la page (SVG) au
+  lieu d'être des caractères Unicode : elles ne dépendent plus des polices
+  du système (voir [Jouer dans le navigateur](#jouer-dans-le-navigateur)).
 - **Signature vérifiée** : l'intégration continue compare la signature du
   benchmark de recherche à celle du dépôt sur les trois systèmes
   (16 131 533 nœuds en v1.4).
@@ -557,9 +558,9 @@ même façon sur tous les systèmes.
   d'arrivée (les coups possibles sont marqués), en la faisant glisser, ou au
   clavier ; pour une promotion, la page demande la pièce. Prime répond après
   avoir réfléchi le temps choisi.
-- **Régler** : son camp (blancs, noirs ou au hasard), le niveau de Prime, de
-  0 à 20, avec sa force en points Elo, son temps de réflexion par coup (de
-  0,5 à 10 s) et son livre d'ouvertures.
+- **Régler** : dans l'onglet « Réglages », son camp (blancs, noirs ou au
+  hasard), le niveau de Prime, de 0 à 20, avec sa force en points Elo, son
+  temps de réflexion par coup (de 0,5 à 10 s) et son livre d'ouvertures.
 - **Suivre** : pendant que Prime réfléchit, la page montre sa profondeur,
   son évaluation et sa vitesse ; ensuite, son coup et ce qu'il en pense. Les
   coups joués s'affichent en notation figurine, l'avance matérielle à côté
