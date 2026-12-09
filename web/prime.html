@@ -96,6 +96,10 @@
   .material .won .piece:first-child { margin-left: 0; }
   .material .piece.black { filter: drop-shadow(0 0 .7px #d6d2ca) drop-shadow(0 0 .7px #d6d2ca); }
   .card.thinking .avatar { animation: ring 1.2s ease-in-out infinite; }
+  .clock { flex: none; min-width: 84px; margin-left: auto; padding: 5px 10px; border-radius: 4px; background: #1f1e1c; color: #8b8987; font-size: 1.2rem; font-weight: 750; font-variant-numeric: tabular-nums; text-align: right; }
+  .clock.running { background: var(--light); color: #262421; }
+  .clock.low.running { background: #e0573f; color: #fff; }
+  .clock.flagged { background: #a33a2a; color: #fff; }
   .card.thinking .who::after { content: "réfléchit…"; margin-left: 8px; color: var(--accent-hover); font-size: .82rem; font-weight: 650; }
   @keyframes ring { 0%, 100% { box-shadow: 0 0 0 2px var(--accent); } 50% { box-shadow: 0 0 0 5px var(--accent-soft); } }
 
@@ -330,7 +334,7 @@
 
   <main class="layout">
     <section class="play" id="play" aria-label="Partie">
-      <div class="card" id="card-top"><span class="avatar"></span><span class="names"><span class="line"><span class="who"></span><span class="sub"></span></span><span class="material"></span></span></div>
+      <div class="card" id="card-top"><span class="avatar"></span><span class="names"><span class="line"><span class="who"></span><span class="sub"></span></span><span class="material"></span></span><span class="clock" hidden></span></div>
       <div class="board-row">
         <div class="evalbar" id="evalbar" role="img" aria-label="Évaluation de Prime">
           <div class="evalbar-fill" id="evalbar-fill"></div>
@@ -348,7 +352,7 @@
           </div>
         </div>
       </div>
-      <div class="card" id="card-bottom"><span class="avatar"></span><span class="names"><span class="line"><span class="who"></span><span class="sub"></span></span><span class="material"></span></span></div>
+      <div class="card" id="card-bottom"><span class="avatar"></span><span class="names"><span class="line"><span class="who"></span><span class="sub"></span></span><span class="material"></span></span><span class="clock" hidden></span></div>
     </section>
 
     <aside class="panel">
@@ -395,6 +399,17 @@
           <input type="range" id="level" min="0" max="20" step="1">
         </div>
         <div class="setting">
+          <div class="label"><span>Pendule</span></div>
+          <div class="segmented" role="radiogroup" aria-label="Pendule">
+            <input type="radio" name="clock" id="clock-none" value="none"><label for="clock-none">Sans</label>
+            <input type="radio" name="clock" id="clock-3-2" value="3+2"><label for="clock-3-2">3+2</label>
+            <input type="radio" name="clock" id="clock-5-3" value="5+3"><label for="clock-5-3">5+3</label>
+            <input type="radio" name="clock" id="clock-10-5" value="10+5"><label for="clock-10-5">10+5</label>
+            <input type="radio" name="clock" id="clock-15-10" value="15+10"><label for="clock-15-10">15+10</label>
+          </div>
+          <p class="hint" id="clock-hint" hidden>Pour la prochaine partie.</p>
+        </div>
+        <div class="setting" id="time-setting">
           <div class="label"><span>Réflexion par coup</span></div>
           <div class="segmented" role="radiogroup" aria-label="Réflexion par coup">
             <input type="radio" name="time" id="time-500" value="500"><label for="time-500">0,5 s</label>
@@ -569,8 +584,10 @@ function fullFen(fen) {
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
 // Réglages, gardés d'une visite à l'autre avec la partie en cours.
-const settings = { side: 'white', level: 10, time: 1000, book: true, evalbar: true, sound: true, theme: 'green' };
+const settings = { side: 'white', level: 10, time: 1000, clock: 'none', book: true, evalbar: true, sound: true, theme: 'green' };
 const THEMES = ['green', 'wood', 'blue'];
+// Cadences : minutes par joueur + secondes ajoutées à chaque coup.
+const CLOCKS = ['none', '3+2', '5+3', '10+5', '15+10'];
 
 const view = {
   engine: null,
@@ -588,6 +605,10 @@ const view = {
   startFen: null,    // position de départ de la partie, si ce n'est pas la position initiale
   marks: new Map(),  // flèches (« e2e4 ») et cercles (« e4 ») tracés au clic droit, avec leur couleur
   cursor: null,      // en revoyant la partie : nombre de demi-coups de la position montrée ; null : la position actuelle
+  clockAtStart: 'none', // cadence de la partie (réglage au début de la partie)
+  clocks: [],        // pendules [blancs, noirs] en millisecondes, par nombre de demi-coups joués
+  turnStart: null,   // instant (performance.now) où le trait a changé de camp
+  flagged: null,     // camp dont le temps est écoulé
   optimistic: null,  // position affichée en attendant la réponse au coup du joueur
   optimisticMove: null,
   fatal: null,       // le moteur n'a pas pu démarrer
@@ -688,6 +709,7 @@ function loadStorage() {
   if (['white', 'black', 'random'].includes(saved.side)) settings.side = saved.side;
   if (Number.isInteger(saved.level) && saved.level >= 0 && saved.level <= 20) settings.level = saved.level;
   if (TIMES.includes(saved.time)) settings.time = saved.time;
+  if (CLOCKS.includes(saved.clock)) settings.clock = saved.clock;
   if (typeof saved.book === 'boolean') settings.book = saved.book;
   if (typeof saved.evalbar === 'boolean') settings.evalbar = saved.evalbar;
   if (typeof saved.sound === 'boolean') settings.sound = saved.sound;
@@ -699,13 +721,20 @@ function loadStorage() {
       && Number.isInteger(entry[0]) && Array.isArray(entry[1])
       && ['cp', 'mate'].includes(entry[1][0]) && Number.isInteger(entry[1][1])) : [];
     const start = typeof game.start === 'string' && !fenProblem(game.start) ? game.start : null;
-    savedGame = { player: game.player, uci: game.uci, evals, start };
+    const clock = CLOCKS.includes(game.clock) ? game.clock : 'none';
+    const clocks = Array.isArray(game.clocks) && game.clocks.length === game.uci.length + 1
+      && game.clocks.every((pair) => Array.isArray(pair) && pair.length === 2
+        && pair.every((time) => Number.isFinite(time) && time >= 0)) ? game.clocks : null;
+    savedGame = { player: game.player, uci: game.uci, evals, start, clock: clocks ? clock : 'none', clocks };
   }
 }
 
 function store() {
   try {
-    const game = view.state ? { player: view.player, uci: view.state.uci, evals: [...view.evals], start: view.startFen } : null;
+    const game = view.state ? {
+      player: view.player, uci: view.state.uci, evals: [...view.evals], start: view.startFen,
+      clock: view.clockAtStart, clocks: view.clockAtStart === 'none' ? null : view.clocks,
+    } : null;
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ settings, game }));
   } catch {
     // Stockage refusé : la partie ne survivra pas à un rechargement.
@@ -888,6 +917,7 @@ function fillCard(card, color) {
     avatar.replaceChildren(pieceSvg({ color, type: 'k' }));
   }
   card.querySelector('.who').textContent = prime ? 'Prime' : 'Toi';
+  fillClock(card, color);
   card.querySelector('.sub').textContent = prime ? levelText(settings.level) : '';
   card.classList.toggle('thinking', prime && view.thinking);
   // Avance matérielle : les pièces gagnées (de la couleur adverse), et
@@ -908,6 +938,95 @@ function fillCard(card, color) {
   material.textContent = '';
   if (won.childElementCount) material.append(won);
   if (points > 0) material.append(`+${points}`);
+}
+
+// ——— Pendules ———
+
+function cadenceOf(clock) {
+  if (clock === 'none') return null;
+  const [minutes, seconds] = clock.split('+').map(Number);
+  return { base: minutes * 60000, increment: seconds * 1000 };
+}
+
+const sideIndex = (color) => (color === 'white' ? 0 : 1);
+
+function clockRunning(color) {
+  const state = view.state;
+  return view.clockAtStart !== 'none' && Boolean(state) && state.status === 'playing'
+    && state.turn === color && view.turnStart !== null && !view.fatal && !view.error;
+}
+
+// Temps restant à `color`, en millisecondes, maintenant (ou à l'instant `at`).
+function clockLeft(color, at = performance.now()) {
+  const times = view.clocks[view.clocks.length - 1];
+  let left = times[sideIndex(color)];
+  if (clockRunning(color)) left -= at - view.turnStart;
+  return Math.max(0, left);
+}
+
+function clockText(ms) {
+  if (ms < 10000) return `${Math.floor(ms / 1000)},${Math.floor((ms % 1000) / 100)}`;
+  const seconds = Math.ceil(ms / 1000);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+function fillClock(card, color) {
+  const clock = card.querySelector('.clock');
+  clock.hidden = view.clockAtStart === 'none' || !view.clocks.length;
+  if (clock.hidden) return;
+  const left = clockLeft(color);
+  clock.textContent = clockText(left);
+  clock.classList.toggle('running', clockRunning(color));
+  clock.classList.toggle('low', left < 20000);
+  clock.classList.toggle('flagged', view.flagged === color);
+}
+
+function renderClocks() {
+  fillClock($('card-top'), other(view.orientation));
+  fillClock($('card-bottom'), view.orientation);
+}
+
+// Le coup de `color` qui mène à `count` demi-coups, joué à l'instant `at` :
+// sa pendule perd le temps passé et gagne l'incrément ; celle de l'autre camp
+// part à l'instant `next`.
+function chargeClock(count, color, at, next = at) {
+  if (view.clockAtStart === 'none') return;
+  const times = [...view.clocks[count - 1]];
+  const index = sideIndex(color);
+  times[index] = Math.max(0, times[index] - (at - view.turnStart)) + cadenceOf(view.clockAtStart).increment;
+  view.clocks.length = count;
+  view.clocks.push(times);
+  view.turnStart = next;
+}
+
+// Le camp `color` ne peut mater avec ce qui lui reste : roi seul, ou roi et
+// un fou ou un cavalier.
+function cannotMate(color, fen) {
+  const pieces = Object.values(parseBoard(fen)).filter((piece) => piece.color === color && piece.type !== 'k');
+  return pieces.length === 0 || (pieces.length === 1 && 'bn'.includes(pieces[0].type));
+}
+
+// Temps écoulé pour `color` : la partie s'arrête.
+function flag(color) {
+  const times = [...view.clocks[view.clocks.length - 1]];
+  times[sideIndex(color)] = 0;
+  view.clocks[view.clocks.length - 1] = times;
+  view.turnStart = null;
+  view.flagged = color;
+  view.selected = null;
+  view.state = { ...view.state, status: 'time', legal: [] };
+  $('promotion').hidden = true;
+  render();
+  store();
+  const result = resultOf(view.state);
+  sound(result === '1/2-1/2' ? 'draw' : color === view.player ? 'loss' : 'win');
+}
+
+function tickClocks() {
+  if (view.clockAtStart === 'none' || !view.state || view.state.status !== 'playing') return;
+  renderClocks();
+  const player = view.player;
+  if (clockRunning(player) && !view.optimistic && clockLeft(player) <= 0) flag(player);
 }
 
 function levelText(level) {
@@ -958,9 +1077,11 @@ function currentEval() {
   const state = view.state;
   const reviewing = Boolean(state) && view.cursor !== null;
   if (!state || (state.status !== 'playing' && !reviewing)) {
-    if (state && state.status === 'checkmate') {
-      const white = state.turn === 'black';
-      return { share: white ? 1 : 0, text: white ? '1-0' : '0-1', label: `mat, ${white ? 'les blancs' : 'les noirs'} gagnent` };
+    const result = resultOf(state);
+    if (result === '1-0' || result === '0-1') {
+      const white = result === '1-0';
+      const how = state.status === 'time' ? 'temps écoulé' : 'mat';
+      return { share: white ? 1 : 0, text: result, label: `${how}, ${white ? 'les blancs' : 'les noirs'} gagnent` };
     }
     return state ? { share: 0.5, text: '½-½', label: 'partie nulle' } : { share: 0.5, text: '', label: 'égalité' };
   }
@@ -1070,6 +1191,11 @@ function endText(state) {
     case 'repetition': return 'Partie nulle par triple répétition.';
     case 'fifty': return `Partie nulle${NBSP}: 50 coups sans prise ni coup de pion.`;
     case 'material': return `Partie nulle${NBSP}: plus assez de matériel pour mater.`;
+    case 'time':
+      if (resultOf(state) === '1/2-1/2') {
+        return `Temps écoulé${NBSP}: partie nulle, ${view.flagged === view.player ? 'Prime' : 'tu'} ne peu${view.flagged === view.player ? 't' : 'x'} plus mater.`;
+      }
+      return view.flagged === view.player ? 'Temps écoulé. Prime gagne.' : `Temps écoulé pour Prime. Tu as gagné${THIN}!`;
     default: return '';
   }
 }
@@ -1078,6 +1204,10 @@ function endText(state) {
 function resultOf(state) {
   if (!state || state.status === 'playing') return null;
   if (state.status === 'checkmate') return state.turn === 'white' ? '0-1' : '1-0';
+  if (state.status === 'time') {
+    if (cannotMate(other(view.flagged), state.fen)) return '1/2-1/2';
+    return view.flagged === 'white' ? '0-1' : '1-0';
+  }
   return '1/2-1/2';
 }
 
@@ -1133,6 +1263,8 @@ function renderControls() {
   $('copy-pgn').disabled = !loaded;
   $('copy-fen').disabled = !loaded;
   $('side-hint').hidden = !view.state || settings.side === view.sideAtStart;
+  $('clock-hint').hidden = !view.state || settings.clock === view.clockAtStart;
+  $('time-setting').hidden = settings.clock !== 'none';
   const overlay = $('overlay');
   overlay.hidden = loaded;
   if (view.fatal) $('overlay-text').textContent = `Prime ne peut pas démarrer${NBSP}: ${view.fatal}.`;
@@ -1274,7 +1406,7 @@ function renderCurve() {
     if (ply <= count) points.push([ply, shareOf(kind, value)]);
   }
   if (state.status !== 'playing') {
-    points.push([count, state.status === 'checkmate' ? (state.turn === 'black' ? 1 : 0) : 0.5]);
+    points.push([count, { '1-0': 1, '0-1': 0 }[resultOf(state)] ?? 0.5]);
   }
   const last = points[points.length - 1][1];
   const line = points.map(([ply, share]) => `L${x(ply)} ${y(share)}`).join(' ');
@@ -1448,10 +1580,15 @@ async function newGame(fen = null) {
   view.evals = new Map();
   view.optimistic = null;
   view.optimisticMove = null;
+  view.flagged = null;
+  view.clockAtStart = settings.clock;
+  const cadence = cadenceOf(settings.clock);
+  view.clocks = cadence ? [[cadence.base, cadence.base]] : [];
   const state = await reset();
   if (generation !== view.generation) return;
   buildBoard();
   view.state = state;
+  view.turnStart = performance.now();
   render();
   store();
   primeIfItsTurn(generation);
@@ -1467,12 +1604,21 @@ async function resume(game) {
   view.cursor = null;
   view.evals = new Map(game.evals || []);
   view.startFen = game.start || null;
+  view.flagged = null;
+  view.clockAtStart = game.clock || 'none';
+  view.clocks = view.clockAtStart === 'none' ? [] : game.clocks.map((pair) => [...pair]);
   let state = await reset();
   for (const move of game.uci) state = await send(`play ${move}`);
   if (generation !== view.generation) return;
   buildBoard();
   view.state = state;
+  // La pendule reprend où elle en était au dernier coup.
+  view.turnStart = performance.now();
   render();
+  if (view.clockAtStart !== 'none' && state.status === 'playing' && clockLeft(state.turn) <= 0) {
+    flag(state.turn);
+    return;
+  }
   primeIfItsTurn(generation);
 }
 
@@ -1487,12 +1633,29 @@ async function primeMove(generation) {
   render();
   const before = view.state.fen;
   const started = performance.now();
+  const prime = view.state.turn;
+  const clock = view.clockAtStart !== 'none';
   try {
-    const state = await send(`go ${settings.level} ${settings.time}`);
-    const wait = MIN_REPLY_MS - (performance.now() - started);
+    const command = clock
+      ? `go ${settings.level} clock ${Math.floor(clockLeft(prime, started))} ${cadenceOf(view.clockAtStart).increment}`
+      : `go ${settings.level} ${settings.time}`;
+    let state = await send(command);
+    const replied = performance.now();
+    if (generation !== view.generation) return;
+    if (clock && clockLeft(prime, replied) <= 0) {
+      // Coup trouvé trop tard : la pendule de Prime est tombée avant.
+      state = await send('undo 1');
+      if (generation !== view.generation) return;
+      view.thinking = false;
+      view.state = state;
+      flag(prime);
+      return;
+    }
+    const wait = MIN_REPLY_MS - (replied - started);
     if (wait > 0) await sleep(wait);
     if (generation !== view.generation) return;
     view.thinking = false;
+    if (clock) chargeClock(state.uci.length, prime, replied, performance.now());
     view.lastPrime = {
       san: state.san,
       fromBook: state.from_book,
@@ -1518,6 +1681,11 @@ async function primeMove(generation) {
 async function playMove(uci, animate) {
   const generation = view.generation;
   const before = view.state.fen;
+  const at = performance.now();
+  if (view.clockAtStart !== 'none' && clockLeft(view.player, at) <= 0) {
+    flag(view.player);
+    return;
+  }
   view.marks.clear();
   view.selected = null;
   view.optimistic = applyLocal(currentPieces(), uci);
@@ -1529,6 +1697,7 @@ async function playMove(uci, animate) {
     if (generation !== view.generation) return;
     view.optimistic = null;
     view.optimisticMove = null;
+    chargeClock(state.uci.length, view.player, at);
     view.state = state;
     render();
     moveSound(before, uci, state);
@@ -1605,6 +1774,8 @@ async function undo() {
   }
   view.marks.clear();
   view.cursor = null;
+  view.flagged = null;
+  if (view.clockAtStart !== 'none') view.clocks.length = keep + 1;
   $('promotion').hidden = true;
   let state;
   if (view.thinking || view.engine.broken) {
@@ -1616,6 +1787,7 @@ async function undo() {
   }
   if (generation !== view.generation) return;
   view.state = state;
+  view.turnStart = performance.now();
   render();
   store();
 }
@@ -1788,6 +1960,9 @@ function pgn() {
     ['Result', result],
   ];
   if (view.startFen) tags.push(['SetUp', '1'], ['FEN', view.startFen]);
+  const cadence = cadenceOf(view.clockAtStart);
+  if (cadence) tags.push(['TimeControl', `${cadence.base / 1000}+${cadence.increment / 1000}`]);
+  if (state.status === 'time') tags.push(['Termination', 'time forfeit']);
   const start = startOf();
   const offset = start.turn === 'black' ? 1 : 0;
   const tokens = [];
@@ -1828,6 +2003,14 @@ function bindControls() {
     input.checked = input.value === settings.side;
     input.addEventListener('change', () => {
       settings.side = input.value;
+      store();
+      renderControls();
+    });
+  }
+  for (const input of document.querySelectorAll('input[name=clock]')) {
+    input.checked = input.value === settings.clock;
+    input.addEventListener('change', () => {
+      settings.clock = input.value;
       store();
       renderControls();
     });
@@ -1954,6 +2137,7 @@ async function start() {
   buildBoard();
   renderLevel();
   render();
+  setInterval(tickClocks, 100);
   try {
     if (typeof WebAssembly !== 'object' || typeof Worker !== 'function') {
       throw new Error('ton navigateur ne connaît pas WebAssembly');
