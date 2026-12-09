@@ -162,6 +162,14 @@
   .coord.file { right: .6cqw; bottom: .5cqw; }
   .coord.rank { left: .6cqw; top: .6cqw; }
 
+  /* Flèches et cercles tracés au clic droit, par-dessus les pièces. */
+  .marks { position: absolute; inset: 0; z-index: 4; width: 100%; height: 100%; pointer-events: none; }
+  .marks .green { --mark: rgba(72, 150, 52, .82); }
+  .marks .red { --mark: rgba(214, 64, 48, .82); }
+  .marks line { stroke: var(--mark); stroke-linecap: butt; }
+  .marks polygon { fill: var(--mark); stroke: none; }
+  .marks circle { fill: none; stroke: var(--mark); }
+
   /* Pièces : SVG dans un carré de 45 sur 45. */
   .piece { position: relative; z-index: 1; display: block; width: 100%; height: 100%; overflow: visible; pointer-events: none; filter: drop-shadow(0 1.5px 1px rgba(0, 0, 0, .25)); }
   .piece.moving { z-index: 3; }
@@ -315,6 +323,7 @@
         </div>
         <div class="board-wrap">
           <div class="board" id="board" role="group" aria-label="Échiquier"></div>
+          <svg class="marks" id="marks" viewBox="0 0 8 8" aria-hidden="true" focusable="false"></svg>
           <div class="overlay" id="overlay"><div class="overlay-card" id="overlay-text">Chargement de Prime…</div></div>
           <div class="overlay" id="promotion" hidden>
             <div class="overlay-card promotion-card" role="dialog" aria-label="Promotion">
@@ -551,6 +560,7 @@ const view = {
   lastPrime: null,   // dernier coup de Prime
   evals: new Map(),  // évaluations de Prime à ses coups, du point de vue des blancs, par nombre de demi-coups joués
   startFen: null,    // position de départ de la partie, si ce n'est pas la position initiale
+  marks: new Map(),  // flèches (« e2e4 ») et cercles (« e4 ») tracés au clic droit, avec leur couleur
   optimistic: null,  // position affichée en attendant la réponse au coup du joueur
   optimisticMove: null,
   fatal: null,       // le moteur n'a pas pu démarrer
@@ -783,6 +793,7 @@ function pieceSvg(piece) {
 
 function render() {
   renderBoard();
+  renderMarks();
   renderCards();
   renderEval();
   renderStatus();
@@ -1163,6 +1174,54 @@ function moveSound(beforeFen, uci, state) {
   }
 }
 
+// ——— Flèches et cercles ———
+
+// Centre d'une case, dans le repère de l'échiquier affiché (8 sur 8).
+function squareCenter(square) {
+  const file = fileOf(square);
+  const rank = Number(square[1]) - 1;
+  const col = view.orientation === 'white' ? file : 7 - file;
+  const row = view.orientation === 'white' ? 7 - rank : rank;
+  return [col + 0.5, row + 0.5];
+}
+
+function renderMarks() {
+  const svg = $('marks');
+  const parts = [];
+  for (const [key, color] of view.marks) {
+    if (key.length === 2) {
+      const [x, y] = squareCenter(key);
+      parts.push(`<circle class="${color}" cx="${x}" cy="${y}" r="0.44" stroke-width="0.08"/>`);
+      continue;
+    }
+    // Flèche : un trait, puis une pointe qui finit près du centre d'arrivée.
+    const [x1, y1] = squareCenter(key.slice(0, 2));
+    const [x2, y2] = squareCenter(key.slice(2, 4));
+    const length = Math.hypot(x2 - x1, y2 - y1);
+    const [ux, uy] = [(x2 - x1) / length, (y2 - y1) / length];
+    const [tipX, tipY] = [x2 - ux * 0.12, y2 - uy * 0.12];
+    const [baseX, baseY] = [tipX - ux * 0.42, tipY - uy * 0.42];
+    const [px, py] = [-uy * 0.26, ux * 0.26];
+    const round = (value) => value.toFixed(3);
+    parts.push(`<line class="${color}" x1="${round(x1 + ux * 0.2)}" y1="${round(y1 + uy * 0.2)}" x2="${round(baseX)}" y2="${round(baseY)}" stroke-width="0.16"/>`
+      + `<polygon class="${color}" points="${round(tipX)},${round(tipY)} ${round(baseX + px)},${round(baseY + py)} ${round(baseX - px)},${round(baseY - py)}"/>`);
+  }
+  svg.innerHTML = parts.join('');
+}
+
+// Ajoute la flèche ou le cercle, ou l'enlève s'il y est déjà de cette couleur.
+function toggleMark(key, color) {
+  if (view.marks.get(key) === color) view.marks.delete(key);
+  else view.marks.set(key, color);
+  renderMarks();
+}
+
+function clearMarks() {
+  if (!view.marks.size) return;
+  view.marks.clear();
+  renderMarks();
+}
+
 // ——— Animation des coups ———
 
 function animateMove(uci) {
@@ -1211,6 +1270,7 @@ async function reset() {
 async function newGame(fen = null) {
   const generation = ++view.generation;
   view.startFen = fen;
+  view.marks.clear();
   view.player = settings.side === 'random' ? (Math.random() < 0.5 ? 'white' : 'black') : settings.side;
   view.sideAtStart = settings.side;
   view.orientation = view.player;
@@ -1235,6 +1295,7 @@ async function resume(game) {
   view.player = game.player;
   view.sideAtStart = settings.side;
   view.orientation = game.player;
+  view.marks.clear();
   view.evals = new Map(game.evals || []);
   view.startFen = game.start || null;
   let state = await reset();
@@ -1288,6 +1349,7 @@ async function primeMove(generation) {
 async function playMove(uci, animate) {
   const generation = view.generation;
   const before = view.state.fen;
+  view.marks.clear();
   view.selected = null;
   view.optimistic = applyLocal(currentPieces(), uci);
   view.optimisticMove = uci;
@@ -1365,6 +1427,7 @@ async function undo() {
   for (const ply of [...view.evals.keys()]) {
     if (ply > keep) view.evals.delete(ply);
   }
+  view.marks.clear();
   $('promotion').hidden = true;
   let state;
   if (view.thinking || view.engine.broken) {
@@ -1412,7 +1475,18 @@ function tap(square, wasSelected) {
 
 const board = $('board');
 
+// Clic droit : un cercle sur la case, ou une flèche jusqu'à la case où il
+// est relâché (Maj : en rouge). Clic gauche : tout s'efface.
+let drawFrom = null;
+
+board.addEventListener('contextmenu', (event) => event.preventDefault());
+
 board.addEventListener('pointerdown', (event) => {
+  if (event.button === 2) {
+    drawFrom = squareAt(event.clientX, event.clientY);
+    return;
+  }
+  if (event.button === 0) clearMarks();
   if (event.button !== 0 || !canMove()) return;
   const square = squareAt(event.clientX, event.clientY);
   if (!square) return;
@@ -1464,6 +1538,13 @@ function endPress() {
 }
 
 board.addEventListener('pointerup', (event) => {
+  if (event.button === 2) {
+    const from = drawFrom;
+    drawFrom = null;
+    const to = squareAt(event.clientX, event.clientY);
+    if (from && to) toggleMark(from === to ? from : from + to, event.shiftKey ? 'red' : 'green');
+    return;
+  }
   if (!press || event.pointerId !== press.pointer) return;
   const current = endPress();
   const square = squareAt(event.clientX, event.clientY);

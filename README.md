@@ -559,7 +559,9 @@ s'affichent de la même façon sur tous les systèmes.
 - **Jouer** : un coup se joue en cliquant sur la pièce puis sur sa case
   d'arrivée (les coups possibles sont marqués), en la faisant glisser, ou au
   clavier ; pour une promotion, la page demande la pièce. Prime répond après
-  avoir réfléchi le temps choisi.
+  avoir réfléchi le temps choisi. Un clic droit trace un cercle sur une case,
+  ou une flèche jusqu'à la case où il est relâché (en rouge avec Maj) ; un
+  clic gauche les efface.
 - **Régler** : dans l'onglet « Réglages », son camp (blancs, noirs ou au
   hasard), le niveau de Prime, de 0 à 20, avec sa force en points Elo, son
   temps de réflexion par coup (de 0,5 à 10 s), son livre d'ouvertures, la
@@ -579,7 +581,7 @@ s'affichent de la même façon sur tous les systèmes.
   format FEN, pour une analyse ailleurs.
 - **Partir d'une position** : un FEN collé dans les réglages lance une
   partie depuis cette position, avec le camp choisi ; le PGN copié la donne
-  (balises  et ).
+  (balises `SetUp` et `FEN`).
 
 Prime calcule dans un fil à part (« worker ») : la page reste fluide pendant
 qu'il cherche. Compilé avec les instructions SIMD de WebAssembly, il y
