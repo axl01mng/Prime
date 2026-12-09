@@ -17,6 +17,12 @@
 //!
 //! La prise en passant, rare mais piégeuse (elle retire deux pions d'une même
 //! rangée et peut ainsi découvrir le roi), est validée en simulant le coup.
+//!
+//! La recherche de quiescence n'examine, hors échec, que les coups tactiques
+//! (prises et promotions en dame) : `generate_tactical_moves` ne produit
+//! qu'eux, sans perdre de temps sur les coups tranquilles, et
+//! `has_legal_moves` dit s'il reste un coup quand il n'y a rien à prendre
+//! (pour reconnaître le pat).
 
 use crate::attacks::{
     between, bishop_attacks, king_attacks, knight_attacks, line, pawn_attacks, rook_attacks,
@@ -30,6 +36,55 @@ use crate::types::{Color, PieceType, Square, CASTLING_MOVES};
 
 /// Ajoute à `list` tous les coups légaux de la position.
 pub fn generate_legal_moves(board: &Board, list: &mut MoveList) {
+    generate::<false>(board, list);
+}
+
+/// Ajoute à `list` les coups légaux tactiques de la position : toutes les
+/// prises (prise en passant et promotions avec prise comprises) et les
+/// promotions en dame sans prise. Ce sont exactement les coups légaux que
+/// retient [`crate::search::ordering::is_tactical`], et dans l'ordre où
+/// `generate_legal_moves` les produit : la recherche de quiescence, qui les
+/// trie à note égale dans l'ordre de la génération, les examine donc dans le
+/// même ordre qu'en filtrant la liste complète.
+pub fn generate_tactical_moves(board: &Board, list: &mut MoveList) {
+    generate::<true>(board, list);
+}
+
+/// Dit si la position a au moins un coup légal, sans forcément tous les
+/// générer : un déplacement du roi ou une avance d'un pion non cloué suffit
+/// le plus souvent à répondre.
+pub fn has_legal_moves(board: &Board) -> bool {
+    let us = board.side_to_move();
+    let them = !us;
+    let ours = board.colors(us);
+    let occupied = board.occupied();
+    let king = board.king_square(us);
+    let without_king = occupied ^ king.bb();
+    if squares(king_attacks(king) & !ours).any(|to| !board.is_attacked_by(to, them, without_king)) {
+        return true;
+    }
+    // Hors échec, l'avance d'un pion qui n'est pas cloué est toujours légale.
+    if board.checkers() == 0 {
+        let theirs = board.colors(them);
+        let pinned = pinned_pieces(board, king, ours, theirs, occupied);
+        let pawns = board.colored_pieces(us, PieceType::Pawn) & !pinned;
+        let up = match us {
+            Color::White => 8,
+            Color::Black => -8,
+        };
+        if shift(pawns, up) & !occupied != 0 {
+            return true;
+        }
+    }
+    let mut list = MoveList::new();
+    generate::<false>(board, &mut list);
+    !list.is_empty()
+}
+
+/// Génération commune : tous les coups légaux, ou seulement les coups
+/// tactiques si `TACTICAL` (voir `generate_tactical_moves`).
+#[inline(always)]
+fn generate<const TACTICAL: bool>(board: &Board, list: &mut MoveList) {
     let us = board.side_to_move();
     let them = !us;
     let ours = board.colors(us);
@@ -40,7 +95,8 @@ pub fn generate_legal_moves(board: &Board, list: &mut MoveList) {
 
     // Le roi, vers les cases que l'adversaire n'attaque pas.
     let without_king = occupied ^ king.bb();
-    for to in squares(king_attacks(king) & !ours) {
+    let king_targets = if TACTICAL { theirs } else { !ours };
+    for to in squares(king_attacks(king) & king_targets) {
         if !board.is_attacked_by(to, them, without_king) {
             let kind = if theirs & to.bb() != 0 {
                 Move::CAPTURE
@@ -64,32 +120,34 @@ pub fn generate_legal_moves(board: &Board, list: &mut MoveList) {
         checkers | between(king, lsb(checkers))
     };
     let pinned = pinned_pieces(board, king, ours, theirs, occupied);
+    // Les pièces autres que les pions ne font de coup tactique qu'en prenant.
+    let piece_targets = if TACTICAL { targets & theirs } else { targets };
 
     // Cavaliers : cloué, un cavalier ne peut jamais bouger.
     for from in squares(board.colored_pieces(us, PieceType::Knight) & !pinned) {
-        push_moves(list, from, knight_attacks(from) & targets, theirs);
+        push_moves(list, from, knight_attacks(from) & piece_targets, theirs);
     }
 
     // Fous, tours et dames (une dame est traitée comme un fou puis comme une tour).
     let queens = board.colored_pieces(us, PieceType::Queen);
     for from in squares(board.colored_pieces(us, PieceType::Bishop) | queens) {
-        let mut destinations = bishop_attacks(from, occupied) & targets;
+        let mut destinations = bishop_attacks(from, occupied) & piece_targets;
         if pinned & from.bb() != 0 {
             destinations &= line(king, from);
         }
         push_moves(list, from, destinations, theirs);
     }
     for from in squares(board.colored_pieces(us, PieceType::Rook) | queens) {
-        let mut destinations = rook_attacks(from, occupied) & targets;
+        let mut destinations = rook_attacks(from, occupied) & piece_targets;
         if pinned & from.bb() != 0 {
             destinations &= line(king, from);
         }
         push_moves(list, from, destinations, theirs);
     }
 
-    generate_pawn_moves(board, list, king, targets, pinned);
+    generate_pawn_moves::<TACTICAL>(board, list, king, targets, pinned);
 
-    if checkers == 0 {
+    if !TACTICAL && checkers == 0 {
         generate_castling(board, list, occupied);
     }
 }
@@ -156,8 +214,10 @@ fn pinned_pieces(
     pinned & ours
 }
 
-/// Coups de pion : avances, prises, promotions et prise en passant.
-fn generate_pawn_moves(
+/// Coups de pion : avances, prises, promotions et prise en passant (si
+/// `TACTICAL`, seulement les prises et les promotions en dame).
+#[inline(always)]
+fn generate_pawn_moves<const TACTICAL: bool>(
     board: &Board,
     list: &mut MoveList,
     king: Square,
@@ -168,10 +228,10 @@ fn generate_pawn_moves(
     let pawns = board.colored_pieces(us, PieceType::Pawn);
 
     // Pions libres : tous ensemble, par décalage de bitboards.
-    pawn_moves_from_set(board, list, pawns & !pinned, targets);
+    pawn_moves_from_set::<TACTICAL>(board, list, pawns & !pinned, targets);
     // Pions cloués : un par un, sans quitter la ligne du clouage.
     for from in squares(pawns & pinned) {
-        pawn_moves_from_set(board, list, from.bb(), targets & line(king, from));
+        pawn_moves_from_set::<TACTICAL>(board, list, from.bb(), targets & line(king, from));
     }
 
     // Prise en passant : on simule le coup et on vérifie qu'aucune pièce
@@ -194,8 +254,15 @@ fn generate_pawn_moves(
     }
 }
 
-/// Avances, prises et promotions des pions de `pawns`, vers les cases de `targets`.
-fn pawn_moves_from_set(board: &Board, list: &mut MoveList, pawns: Bitboard, targets: Bitboard) {
+/// Avances, prises et promotions des pions de `pawns`, vers les cases de
+/// `targets` (si `TACTICAL`, seulement les prises et les promotions en dame).
+#[inline(always)]
+fn pawn_moves_from_set<const TACTICAL: bool>(
+    board: &Board,
+    list: &mut MoveList,
+    pawns: Bitboard,
+    targets: Bitboard,
+) {
     if pawns == 0 {
         return;
     }
@@ -211,17 +278,18 @@ fn pawn_moves_from_set(board: &Board, list: &mut MoveList, pawns: Bitboard, targ
     };
 
     let single = shift(pawns, up) & empty;
-    // L'avance double passe par une case vide (`single`) avant de compter la cible.
-    let double = shift(single, up) & empty & double_push_rank & targets;
-    let single = single & targets;
     let west = shift(pawns & !FILE_A, up_west) & theirs & targets;
     let east = shift(pawns & !FILE_H, up_east) & theirs & targets;
 
-    for to in squares(single & !promotion_rank) {
-        list.push(Move::new(to.offset(-up), to, Move::QUIET));
-    }
-    for to in squares(double) {
-        list.push(Move::new(to.offset(-2 * up), to, Move::DOUBLE_PUSH));
+    if !TACTICAL {
+        // L'avance double passe par une case vide (`single`) avant de compter la cible.
+        let double = shift(single, up) & empty & double_push_rank & targets;
+        for to in squares(single & targets & !promotion_rank) {
+            list.push(Move::new(to.offset(-up), to, Move::QUIET));
+        }
+        for to in squares(double) {
+            list.push(Move::new(to.offset(-2 * up), to, Move::DOUBLE_PUSH));
+        }
     }
     for to in squares(west & !promotion_rank) {
         list.push(Move::new(to.offset(-up_west), to, Move::CAPTURE));
@@ -229,8 +297,17 @@ fn pawn_moves_from_set(board: &Board, list: &mut MoveList, pawns: Bitboard, targ
     for to in squares(east & !promotion_rank) {
         list.push(Move::new(to.offset(-up_east), to, Move::CAPTURE));
     }
-    for to in squares(single & promotion_rank) {
-        push_promotions(list, to.offset(-up), to, false);
+    for to in squares(single & targets & promotion_rank) {
+        if TACTICAL {
+            list.push(Move::new_promotion(
+                to.offset(-up),
+                to,
+                PieceType::Queen,
+                false,
+            ));
+        } else {
+            push_promotions(list, to.offset(-up), to, false);
+        }
     }
     for to in squares(west & promotion_rank) {
         push_promotions(list, to.offset(-up_west), to, true);
@@ -362,6 +439,76 @@ mod tests {
         let moves = moves_of("8/P7/8/8/8/8/8/k6K w - - 0 1");
         let promotions: Vec<&String> = moves.iter().filter(|m| m.starts_with("a7a8")).collect();
         assert_eq!(promotions, ["a7a8b", "a7a8n", "a7a8q", "a7a8r"]);
+    }
+
+    /// Positions variées : celles des perft de référence, et les positions
+    /// de parties jouées au hasard à partir de chacune.
+    fn sample_positions() -> Vec<Board> {
+        let mut rng = crate::rng::Rng::new(1);
+        let mut positions = Vec::new();
+        for reference in crate::perft::REFERENCE_POSITIONS {
+            for _ in 0..40 {
+                let mut board = Board::from_fen(reference.fen).unwrap();
+                for _ in 0..rng.below(120) {
+                    let moves = board.legal_moves();
+                    if moves.is_empty() {
+                        break;
+                    }
+                    board.make_move(moves[rng.below(moves.len())]);
+                    positions.push(board.clone());
+                }
+            }
+        }
+        positions
+    }
+
+    #[test]
+    fn tactical_moves_are_the_tactical_legal_moves_in_the_same_order() {
+        use crate::search::ordering::is_tactical;
+        let positions = sample_positions();
+        assert!(positions.len() > 10_000);
+        let (mut checks, mut promotions, mut en_passant) = (0, 0, 0);
+        for board in &positions {
+            let expected: Vec<Move> = board
+                .legal_moves()
+                .iter()
+                .copied()
+                .filter(|&mv| is_tactical(mv))
+                .collect();
+            let mut list = MoveList::new();
+            generate_tactical_moves(board, &mut list);
+            assert_eq!(
+                list.iter().copied().collect::<Vec<_>>(),
+                expected,
+                "{board:?}"
+            );
+            checks += usize::from(board.in_check());
+            promotions += usize::from(expected.iter().any(|mv| mv.promotion().is_some()));
+            en_passant += usize::from(expected.iter().any(|mv| mv.is_en_passant()));
+        }
+        // L'échantillon couvre les cas particuliers.
+        assert!(checks > 100 && promotions > 100 && en_passant > 10);
+    }
+
+    #[test]
+    fn has_legal_moves_agrees_with_the_generator() {
+        let mut positions = sample_positions();
+        for fen in [
+            "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3",
+            "k7/8/1Q6/8/8/8/8/7K b - - 0 1",
+            // Pat avec un pion bloqué et un pion cloué.
+            "8/8/8/8/8/1p6/1P6/k1K5 b - - 0 1",
+            "8/8/8/8/k7/p7/P7/K1q5 w - - 0 1",
+        ] {
+            positions.push(Board::from_fen(fen).unwrap());
+        }
+        let mut without_moves = 0;
+        for board in &positions {
+            let expected = !board.legal_moves().is_empty();
+            assert_eq!(has_legal_moves(board), expected, "{board:?}");
+            without_moves += usize::from(!expected);
+        }
+        assert!(without_moves >= 2);
     }
 
     #[test]

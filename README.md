@@ -410,8 +410,10 @@ graphique (voir [Utilisation](#utilisation)).
 
 | fichier | système |
 |---------|---------|
-| `prime-X.Y.Z-windows-x86_64.exe` | Windows 64 bits |
-| `prime-X.Y.Z-linux-x86_64` | Linux sur PC (x86-64), toutes distributions (exécutable statique) |
+| `prime-X.Y.Z-windows-x86_64-avx2.exe` | Windows 64 bits, processeur avec AVX2 (plus rapide) |
+| `prime-X.Y.Z-windows-x86_64.exe` | Windows 64 bits, tout processeur |
+| `prime-X.Y.Z-linux-x86_64-avx2` | Linux sur PC (x86-64), processeur avec AVX2 (plus rapide) |
+| `prime-X.Y.Z-linux-x86_64` | Linux sur PC (x86-64), tout processeur ; toutes distributions (exécutable statique) |
 | `prime-X.Y.Z-linux-aarch64` | Linux sur ARM 64 bits (Raspberry Pi 4 et 5, serveurs ARM) |
 | `prime-X.Y.Z-macos-aarch64` | Mac à puce Apple (M1 et suivants) |
 | `prime-X.Y.Z-macos-x86_64` | Mac à processeur Intel |

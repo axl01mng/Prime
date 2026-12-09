@@ -144,6 +144,7 @@ use std::time::Duration;
 use crate::board::Board;
 use crate::clock::Instant;
 use crate::eval::{self, Value};
+use crate::movegen::{generate_legal_moves, generate_tactical_moves, has_legal_moves};
 use crate::moves::{Move, MoveList};
 use crate::nnue::{self, Network, NnueStack};
 use crate::syzygy::{Tablebases, MAX_DTZ};
@@ -1719,10 +1720,21 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        let moves = board.legal_moves();
+        // Hors échec, seuls les coups tactiques sont examinés : on ne génère
+        // qu'eux, et, s'il n'y a rien à prendre, on vérifie à part qu'il reste
+        // un coup (sinon, c'est pat).
         let in_check = board.in_check();
-        if moves.is_empty() {
-            return if in_check { mated_in(ply) } else { DRAW };
+        let mut moves = MoveList::new();
+        if in_check {
+            generate_legal_moves(board, &mut moves);
+            if moves.is_empty() {
+                return mated_in(ply);
+            }
+        } else {
+            generate_tactical_moves(board, &mut moves);
+            if moves.is_empty() && !has_legal_moves(board) {
+                return DRAW;
+            }
         }
         if ply >= MAX_PLY - 1 {
             return self.evaluate(board);

@@ -3,6 +3,11 @@
 # un brouillon de release avec ces fichiers et leurs empreintes SHA-256 : il
 # ne reste qu'à écrire le texte et à publier.
 #
+# Pour Windows et Linux x86-64, deux exécutables : l'un générique, qui tourne
+# sur tout processeur x86-64, l'autre compilé pour le niveau x86-64-v3 (AVX2,
+# BMI2, POPCNT : processeurs Intel depuis 2013 et AMD depuis 2015), plus
+# rapide, mais qui s'arrête aussitôt sur un processeur plus ancien.
+#
 # Lancé à la main (onglet Actions), il construit les mêmes fichiers sans
 # créer de release : on les trouve dans les artefacts de l'exécution.
 name: Release
@@ -30,9 +35,11 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x86_64, ext: .exe }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x86_64-avx2, ext: .exe, rustflags: -C target-cpu=x86-64-v3 }
           # Sous Linux, un exécutable statique (musl) : il tourne sur toutes
           # les distributions, quelle que soit leur version de la glibc.
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: linux-x86_64 }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: linux-x86_64-avx2, rustflags: -C target-cpu=x86-64-v3 }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: linux-aarch64 }
           - { os: macos-latest, target: aarch64-apple-darwin, name: macos-aarch64 }
           # Compilé sur un Mac à puce Apple pour les Mac à processeur Intel :
@@ -54,6 +61,8 @@ jobs:
           rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
           rustup default stable
       - name: Compilation
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Fichier de la release
         run: |
