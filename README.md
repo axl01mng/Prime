@@ -374,8 +374,8 @@ propre version précédente ne se retrouve qu'en partie contre un autre moteur.
   ses meilleurs, avec d'autant plus de liberté que le niveau est bas ; un mat
   qu'il voit est toujours joué. Au niveau 20, il joue de toute sa force. Les
   options `UCI_LimitStrength` et `UCI_Elo` choisissent le niveau d'après une
-  force en points Elo, mesurée contre Stockfish : environ 410 au niveau 0,
-  1960 au niveau 10 et 2750 au niveau 19 (voir
+  force en points Elo, mesurée contre Stockfish : environ 380 au niveau 0,
+  2180 au niveau 10 et 2810 au niveau 19 (voir
   [Niveaux de force](#niveaux-de-force)).
 - **Plusieurs variantes** : avec l'option `MultiPV`, Prime cherche les n
   meilleurs coups, chacun avec son score et sa variante, pour analyser une
@@ -467,6 +467,10 @@ propre version précédente ne se retrouve qu'en partie contre un autre moteur.
 - **Contre Stockfish** : contre Stockfish 19 réglé à 3100 Elo, 33,7 % des
   points sur 600 parties (+88 −284 =228), soit environ 2980 sur cette échelle
   et 65 Elo de plus que la v1.3 (voir [Tournois](#tournois)).
+- **Niveaux recalibrés** : les 20 niveaux bridés, remesurés contre
+  Stockfish, vont de 380 à 2810 Elo (de 410 à 2750 en v1.3) ; les niveaux 8
+  à 19 gagnent de 60 à 220 Elo, et `UCI_Elo` suit la nouvelle table (voir
+  [Niveaux de force](#niveaux-de-force)).
 
 ## Télécharger
 
@@ -641,7 +645,7 @@ option name Threads type spin default 1 min 1 max 256
 option name MultiPV type spin default 1 min 1 max 256
 option name Skill Level type spin default 20 min 0 max 20
 option name UCI_LimitStrength type check default false
-option name UCI_Elo type spin default 410 min 410 max 2750
+option name UCI_Elo type spin default 380 min 380 max 2810
 option name Move Overhead type spin default 30 min 0 max 5000
 option name Use NNUE type check default true
 option name OwnBook type check default false
@@ -1013,22 +1017,27 @@ Force de chaque niveau, mesurée contre Stockfish 19 réglé en Elo, à 10 s plu
 
 | niveau |  Elo | niveau |  Elo |
 |-------:|-----:|-------:|-----:|
-|      0 |  410 |     10 | 1960 |
-|      1 |  550 |     11 | 2210 |
-|      2 |  700 |     12 | 2450 |
-|      3 |  810 |     13 | 2550 |
-|      4 |  930 |     14 | 2560 |
-|      5 | 1110 |     15 | 2590 |
-|      6 | 1280 |     16 | 2680 |
-|      7 | 1380 |     17 | 2710 |
-|      8 | 1470 |     18 | 2740 |
-|      9 | 1660 |     19 | 2750 |
+|      0 |  380 |     10 | 2180 |
+|      1 |  580 |     11 | 2360 |
+|      2 |  790 |     12 | 2590 |
+|      3 |  910 |     13 | 2680 |
+|      4 | 1040 |     14 | 2740 |
+|      5 | 1150 |     15 | 2750 |
+|      6 | 1350 |     16 | 2780 |
+|      7 | 1490 |     17 | 2790 |
+|      8 | 1630 |     18 | 2800 |
+|      9 | 1730 |     19 | 2810 |
 
 Le niveau 20, la pleine force, se situe vers 2980 sur la même échelle. Les
 niveaux 1, 3, 7 et 17 sont interpolés entre leurs voisins ; les autres sont
-mesurés à ±80 Elo près environ (jusqu'à ±190 sous le niveau 5). Ce sont des
-Elo de moteurs, sur l'échelle de Stockfish : ils ne se comparent pas
-directement au classement FIDE d'un joueur.
+mesurés à ±80 Elo près environ (jusqu'à ±210 sous le niveau 5), sur 80
+parties chacun, puis rendus croissants : les niveaux 14 et 15, comme 18 et
+19, sont sortis dans le désordre, à quelques points l'un de l'autre. Depuis
+la v1.3, les niveaux 8 à 19 ont gagné de 60 à 220 Elo, le plus au niveau
+10 ; en dessous, les écarts vont de −30 (niveau 0) à +110 Elo, pour des
+niveaux mesurés moins précisément, de proche en proche à partir du
+niveau 6. Ce sont des Elo de moteurs, sur l'échelle de Stockfish : ils ne
+se comparent pas directement au classement FIDE d'un joueur.
 
 Avec l'option `UCI_LimitStrength` activée, `UCI_Elo` choisit le niveau
 d'après cette table, entre deux niveaux entiers au prorata de l'écart : une

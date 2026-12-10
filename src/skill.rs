@@ -34,8 +34,8 @@ pub const MAX_LEVEL: u32 = 20;
 /// la table est rendue croissante. Précision : environ ±80 Elo, davantage
 /// pour les niveaux 0 à 4 (jusqu'à ±190).
 pub const ELO_OF_LEVEL: [u32; MAX_LEVEL as usize] = [
-    410, 550, 700, 810, 930, 1110, 1280, 1380, 1470, 1660, 1960, 2210, 2450, 2550, 2560, 2590,
-    2680, 2710, 2740, 2750,
+    380, 580, 790, 910, 1040, 1150, 1350, 1490, 1630, 1730, 2180, 2360, 2590, 2680, 2740, 2750,
+    2780, 2790, 2800, 2810,
 ];
 
 /// Force du niveau le plus faible.
