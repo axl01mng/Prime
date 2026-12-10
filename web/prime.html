@@ -170,6 +170,7 @@
   .marks { position: absolute; inset: 0; z-index: 4; width: 100%; height: 100%; pointer-events: none; }
   .marks .green { --mark: rgba(72, 150, 52, .82); }
   .marks .red { --mark: rgba(214, 64, 48, .82); }
+  .marks .blue { --mark: rgba(58, 130, 212, .8); }
   .marks line { stroke: var(--mark); stroke-linecap: butt; }
   .marks polygon { fill: var(--mark); stroke: none; }
   .marks circle { fill: none; stroke: var(--mark); }
@@ -236,6 +237,8 @@
   .curve .mid { stroke: rgba(140, 136, 128, .8); stroke-width: 1; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
   .curve .at { stroke: var(--accent-hover); stroke-width: 2; vector-effect: non-scaling-stroke; }
   .curve .hover { stroke: #e2a33a; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+  .curve .dot { stroke-width: 7; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+  .curve .dot-edge { stroke: #262421; stroke-width: 10; stroke-linecap: round; vector-effect: non-scaling-stroke; }
   .curve-tip { position: absolute; bottom: calc(100% + 6px); z-index: 2; padding: 4px 8px; border-radius: 5px; background: #161513; box-shadow: 0 4px 12px rgba(0, 0, 0, .45); color: var(--text); font-size: .78rem; font-weight: 650; white-space: nowrap; transform: translateX(-50%); pointer-events: none; }
   .nav { display: grid; grid-template-columns: auto auto 1fr auto auto; align-items: center; gap: 6px; padding: 8px 16px; border-top: 1px solid var(--line); }
   .nav .btn { padding: 6px 10px; }
@@ -248,6 +251,24 @@
   .moves .empty { background: none; }
   .moves .result { color: var(--text); font-weight: 800; }
   .copy { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--line); }
+  /* Analyse d'après-partie : coups marqués ?!, ? et ??. */
+  .nag { margin-left: 2px; font-weight: 800; }
+  .inaccuracy { --nag: #e8c547; }
+  .mistake { --nag: #ee8f2f; }
+  .blunder { --nag: #e5533f; }
+  .nag, .tally .head { color: var(--nag); }
+  .curve .dot { stroke: var(--nag); }
+  .analysis { display: grid; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--line); font-size: .84rem; }
+  .analysis-row { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 10px; }
+  .progress { height: 6px; overflow: hidden; border-radius: 3px; background: var(--button); }
+  .progress-bar { width: 0; height: 100%; background: var(--accent-hover); transition: width .2s; }
+  .analysis-count { color: var(--muted); font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .tally { display: grid; grid-template-columns: 1fr repeat(3, 3.6em); gap: 2px 6px; font-variant-numeric: tabular-nums; }
+  .tally > span { text-align: center; }
+  .tally > .who-row { color: var(--muted); font-weight: 650; text-align: left; }
+  .tally .head { font-weight: 800; }
+  .analysis-move { min-height: 2.6em; color: var(--muted); line-height: 1.3; }
+  .analysis-move strong { color: var(--text); }
 
   .settings { display: grid; align-content: start; gap: 16px; padding: 16px; overflow-y: auto; }
   .setting { display: grid; gap: 7px; }
@@ -370,6 +391,15 @@
         <div class="curve" id="curve">
           <svg viewBox="0 0 100 40" preserveAspectRatio="none" role="img" id="curve-svg" aria-label="Courbe d'évaluation de la partie"></svg>
           <div class="curve-tip" id="curve-tip" hidden></div>
+        </div>
+        <div class="analysis" id="analysis">
+          <div class="analysis-row">
+            <button class="btn small" id="analyze" type="button">Analyser la partie</button>
+            <div class="progress" id="analysis-progress" aria-hidden="true"><div class="progress-bar" id="analysis-bar"></div></div>
+            <span class="analysis-count" id="analysis-count" aria-live="polite"></span>
+          </div>
+          <div class="tally" id="tally" hidden></div>
+          <div class="analysis-move" id="analysis-move" hidden></div>
         </div>
         <div class="nav" role="group" aria-label="Revoir la partie">
           <button class="btn" id="nav-first" type="button" title="Début de la partie (Origine)" aria-label="Début de la partie"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5v14"/><path d="m18 6-6 6 6 6"/></svg></button>
@@ -535,6 +565,15 @@ const TIMES = [500, 1000, 2000, 5000, 10000];
 // Délai minimal avant d'afficher la réponse de Prime : un coup instantané
 // (livre, niveau faible) passerait inaperçu.
 const MIN_REPLY_MS = 350;
+// Réflexion de l'analyse d'après-partie, par position.
+const ANALYSIS_MS = 400;
+// Coups marqués d'après la chance de gain perdue (de 0 à 1) : à partir de
+// 15 % une gaffe, de 10 % une erreur, de 5 % une imprécision.
+const JUDGEMENTS = [
+  { threshold: 0.15, kind: 'blunder', sign: '??', name: 'gaffe', plural: 'gaffes' },
+  { threshold: 0.10, kind: 'mistake', sign: '?', name: 'erreur', plural: 'erreurs' },
+  { threshold: 0.05, kind: 'inaccuracy', sign: '?!', name: 'imprécision', plural: 'imprécisions' },
+];
 const STORAGE_KEY = 'prime-web';
 // Espaces insécables : fine avant ! et ?, normale avant :.
 const THIN = ' ';
@@ -609,6 +648,8 @@ const view = {
   clocks: [],        // pendules [blancs, noirs] en millisecondes, par nombre de demi-coups joués
   turnStart: null,   // instant (performance.now) où le trait a changé de camp
   flagged: null,     // camp dont le temps est écoulé
+  analysis: new Map(), // analyse d'après-partie, par nombre de demi-coups : { eval, best, san, result }
+  analyzing: null,   // analyse en cours : { done, total, stop }
   optimistic: null,  // position affichée en attendant la réponse au coup du joueur
   optimisticMove: null,
   fatal: null,       // le moteur n'a pas pu démarrer
@@ -725,7 +766,14 @@ function loadStorage() {
     const clocks = Array.isArray(game.clocks) && game.clocks.length === game.uci.length + 1
       && game.clocks.every((pair) => Array.isArray(pair) && pair.length === 2
         && pair.every((time) => Number.isFinite(time) && time >= 0)) ? game.clocks : null;
-    savedGame = { player: game.player, uci: game.uci, evals, start, clock: clocks ? clock : 'none', clocks };
+    const analysis = Array.isArray(game.analysis) ? game.analysis.filter((entry) => Array.isArray(entry)
+      && entry.length === 5 && Number.isInteger(entry[0]) && entry[0] >= 0 && entry[0] <= game.uci.length
+      && (entry[1] === null || (Array.isArray(entry[1]) && ['cp', 'mate'].includes(entry[1][0]) && Number.isInteger(entry[1][1])))
+      && (entry[2] === null || /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(entry[2]))
+      && (entry[3] === null || typeof entry[3] === 'string')
+      && [null, '1-0', '0-1', '1/2-1/2'].includes(entry[4])
+      && (entry[1] !== null || entry[4] !== null)) : [];
+    savedGame = { player: game.player, uci: game.uci, evals, start, clock: clocks ? clock : 'none', clocks, analysis };
   }
 }
 
@@ -734,6 +782,7 @@ function store() {
     const game = view.state ? {
       player: view.player, uci: view.state.uci, evals: [...view.evals], start: view.startFen,
       clock: view.clockAtStart, clocks: view.clockAtStart === 'none' ? null : view.clocks,
+      analysis: [...view.analysis].map(([ply, entry]) => [ply, entry.eval, entry.best, entry.san, entry.result]),
     } : null;
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ settings, game }));
   } catch {
@@ -808,7 +857,7 @@ function canMove() {
   const state = view.state;
   return Boolean(state) && state.status === 'playing' && state.turn === view.player
     && !view.thinking && !view.optimistic && !view.fatal && !view.engine.broken && $('promotion').hidden
-    && view.cursor === null;
+    && view.cursor === null && !view.analyzing;
 }
 
 // ——— Affichage ———
@@ -867,6 +916,7 @@ function render() {
   renderEval();
   renderStatus();
   renderMoves();
+  renderAnalysis();
   renderControls();
 }
 
@@ -1090,13 +1140,7 @@ function currentEval() {
     const [kind, value] = view.info.score;
     score = [kind, other(view.player) === 'white' ? value : -value];
   } else {
-    let latest = -1;
-    for (const [ply, entry] of view.evals) {
-      if (ply <= (reviewing ? view.cursor : state.uci.length) && ply > latest) {
-        latest = ply;
-        score = entry;
-      }
-    }
+    score = evalAt(reviewing ? view.cursor : state.uci.length);
   }
   const [kind, value] = score || ['cp', 0];
   if (kind === 'mate') {
@@ -1217,7 +1261,7 @@ function renderMoves() {
   const state = view.state;
   const moves = state ? state.moves : [];
   const result = resultOf(state);
-  const key = `${view.startFen}|${moves.join(' ')}|${result}|${view.cursor}`;
+  const key = `${view.startFen}|${moves.join(' ')}|${result}|${view.cursor}|${view.analysis.size}`;
   if (key === renderedMoves) return;
   renderedMoves = key;
   const box = $('moves');
@@ -1244,7 +1288,16 @@ function renderMoves() {
     const slot = index + offset;
     if (slot % 2 === 0) cell('num', `${start.number + slot / 2}.`);
     const shown = view.cursor === null ? moves.length : view.cursor;
-    cell(index === shown - 1 ? 'mv current' : 'mv', fan(move)).dataset.ply = index + 1;
+    const div = cell(index === shown - 1 ? 'mv current' : 'mv', fan(move));
+    div.dataset.ply = index + 1;
+    const judged = judgement(index + 1);
+    if (judged) {
+      const nag = document.createElement('span');
+      nag.className = `nag ${judged.kind}`;
+      nag.title = judged.name;
+      nag.textContent = judged.sign;
+      div.append(nag);
+    }
   });
   if ((moves.length + offset) % 2 === 1) cell('mv', '');
   if (result) cell('result', result.replace('1/2', '½'));
@@ -1361,9 +1414,11 @@ function moveSound(beforeFen, uci, state) {
 // Demi-coups que couvre la courbe : la partie, et au moins 20.
 const curveSpan = () => Math.max(view.state ? view.state.uci.length : 0, 20);
 
-// Dernière évaluation de Prime à `ply` demi-coups ou avant : [type, valeur]
-// du point de vue des blancs, ou null.
+// Évaluation à `ply` demi-coups : celle de l'analyse, sinon la dernière de
+// Prime jusque-là ; [type, valeur] du point de vue des blancs, ou null.
 function evalAt(ply) {
+  const analysed = view.analysis.get(ply);
+  if (analysed && analysed.eval) return analysed.eval;
   let latest = -1;
   let found = null;
   for (const [at, entry] of view.evals) {
@@ -1400,13 +1455,26 @@ function renderCurve() {
   const span = curveSpan();
   const x = (ply) => ((ply / span) * 100).toFixed(2);
   const y = (share) => ((1 - share) * 40).toFixed(2);
-  // Départ à égalité, chaque évaluation de Prime, puis le résultat.
-  const points = [[0, 0.5]];
-  for (const [ply, [kind, value]] of [...view.evals].sort((a, b) => a[0] - b[0])) {
-    if (ply <= count) points.push([ply, shareOf(kind, value)]);
+  // Départ à égalité (ou selon l'analyse), chaque évaluation de l'analyse ou
+  // de Prime, puis le résultat.
+  const points = [];
+  for (let ply = 0; ply <= count; ply++) {
+    const analysed = view.analysis.get(ply);
+    const entry = (analysed && analysed.eval) || view.evals.get(ply);
+    if (entry) points.push([ply, shareOf(...entry)]);
+    else if (ply === 0) points.push([0, 0.5]);
   }
   if (state.status !== 'playing') {
     points.push([count, { '1-0': 1, '0-1': 0 }[resultOf(state)] ?? 0.5]);
+  }
+  const shareAt = (ply) => points.reduce((found, [at, share]) => (at <= ply ? share : found), 0.5);
+  let dots = '';
+  for (let ply = 1; ply <= count; ply++) {
+    const judged = judgement(ply);
+    if (!judged) continue;
+    const [cx, cy] = [x(ply), y(shareAt(ply))];
+    dots += `<line class="dot-edge" x1="${cx}" y1="${cy}" x2="${cx}" y2="${cy}"/>`
+      + `<line class="dot ${judged.kind}" x1="${cx}" y1="${cy}" x2="${cx}" y2="${cy}"/>`;
   }
   const last = points[points.length - 1][1];
   const line = points.map(([ply, share]) => `L${x(ply)} ${y(share)}`).join(' ');
@@ -1414,7 +1482,8 @@ function renderCurve() {
   $('curve-svg').innerHTML = `<path class="area" d="M0 40 ${line} L${x(count)} ${y(last)} L${x(count)} 40Z"/>`
     + '<line class="mid" x1="0" y1="20" x2="100" y2="20"/>'
     + `<line class="at" x1="${x(shown)}" y1="0" x2="${x(shown)}" y2="40"/>`
-    + '<line class="hover" id="curve-hover" x1="0" y1="0" x2="0" y2="40" visibility="hidden"/>';
+    + '<line class="hover" id="curve-hover" x1="0" y1="0" x2="0" y2="40" visibility="hidden"/>'
+    + dots;
   $('curve-svg').setAttribute('aria-label', `Courbe d'évaluation de la partie : ${points.length - 1} évaluations de Prime, la dernière ${evalLabel(evalAt(count))} pour les blancs`);
 }
 
@@ -1434,7 +1503,9 @@ function curveHover(event) {
   hover.setAttribute('x2', at);
   hover.setAttribute('visibility', 'visible');
   const tip = $('curve-tip');
-  tip.textContent = ply === 0 ? `Départ${NBSP}: ${evalLabel(null)}` : `Après ${moveLabel(ply)}${NBSP}: ${evalLabel(evalAt(ply))}`;
+  const judged = ply > 0 && judgement(ply);
+  const sign = judged ? judged.sign : '';
+  tip.textContent = ply === 0 ? `Départ${NBSP}: ${evalLabel(evalAt(0))}` : `Après ${moveLabel(ply)}${sign}${NBSP}: ${evalLabel(evalAt(ply))}`;
   tip.hidden = false;
   const width = $('curve').clientWidth;
   const left = (ply / curveSpan()) * width;
@@ -1473,6 +1544,153 @@ function renderReview() {
   $('nav-last').disabled = !reviewing;
 }
 
+// ——— Analyse d'après-partie ———
+
+// Chance de gain des blancs (de 0 à 1) d'une position analysée.
+function whiteChance(entry) {
+  if (entry.result) return { '1-0': 1, '0-1': 0 }[entry.result] ?? 0.5;
+  const [kind, value] = entry.eval;
+  if (kind === 'mate') return value > 0 ? 1 : 0;
+  return 1 / (1 + Math.exp(-0.00368208 * value));
+}
+
+// Jugement du coup qui mène à `ply` demi-coups (une entrée de JUDGEMENTS),
+// ou null : coup juste, ou pas encore analysé.
+function judgement(ply) {
+  const before = view.analysis.get(ply - 1);
+  const after = view.analysis.get(ply);
+  if (!before || !after || !view.state || before.best === view.state.uci[ply - 1]) return null;
+  const white = moverOf(ply - 1) === 'white';
+  const lost = white ? whiteChance(before) - whiteChance(after) : whiteChance(after) - whiteChance(before);
+  return JUDGEMENTS.find((judged) => lost >= judged.threshold) || null;
+}
+
+function canAnalyze() {
+  const state = view.state;
+  if (!state || view.fatal || view.error || view.thinking || view.optimistic || view.analyzing) return false;
+  if (!state.uci.length || (state.status === 'playing' && view.clockAtStart !== 'none')) return false;
+  for (let ply = 0; ply <= state.uci.length; ply++) {
+    if (!view.analysis.has(ply)) return true;
+  }
+  return false;
+}
+
+// Analyse chaque position de la partie pas encore analysée, de la première
+// à la dernière ; s'arrête à la demande, ou si la partie change.
+async function analyzeGame() {
+  if (!canAnalyze()) return;
+  const generation = view.generation;
+  const state = view.state;
+  const count = state.uci.length;
+  const ended = ['checkmate', 'stalemate', 'repetition', 'fifty', 'material'].includes(state.status);
+  const todo = [];
+  for (let ply = 0; ply <= count; ply++) {
+    if (!view.analysis.has(ply)) todo.push(ply);
+  }
+  const run = { done: 0, total: todo.length, stop: false };
+  view.analyzing = run;
+  render();
+  try {
+    for (const ply of todo) {
+      if (run.stop) break;
+      if (ply === count && ended) {
+        // Partie finie : la position finale vaut le résultat.
+        view.analysis.set(ply, { eval: null, best: null, san: null, result: resultOf(state) });
+      } else {
+        const reply = await send(`analyze ${ply} ${ANALYSIS_MS}`);
+        if (generation !== view.generation || view.analyzing !== run) return;
+        const [kind, value] = reply.score.split(' ');
+        const white = moverOf(ply) === 'white';
+        view.analysis.set(ply, {
+          eval: [kind, white ? Number(value) : -Number(value)], best: reply.best, san: reply.san, result: null,
+        });
+      }
+      run.done += 1;
+      render();
+    }
+  } catch (error) {
+    if (generation !== view.generation || view.analyzing !== run) return;
+    view.analyzing = null;
+    fail(error);
+    return;
+  }
+  view.analyzing = null;
+  render();
+  store();
+}
+
+function stopAnalysis() {
+  if (view.analyzing) view.analyzing.stop = true;
+}
+
+function renderAnalysis() {
+  const state = view.state;
+  const run = view.analyzing;
+  const count = state ? state.uci.length : 0;
+  let analysed = 0;
+  for (let ply = 0; ply <= count; ply++) {
+    if (view.analysis.has(ply)) analysed += 1;
+  }
+  const seconds = String(ANALYSIS_MS / 1000).replace('.', ',');
+  const button = $('analyze');
+  button.textContent = run ? 'Arrêter' : analysed ? 'Compléter l\'analyse' : 'Analyser la partie';
+  button.disabled = run ? run.stop : !canAnalyze();
+  const complete = Boolean(state) && count > 0 && analysed === count + 1;
+  button.hidden = complete && !run;
+  if (state && state.status === 'playing' && view.clockAtStart !== 'none' && !run) {
+    button.title = 'Avec une pendule, l\'analyse attend la fin de la partie.';
+  } else {
+    button.title = `Prime cherche chaque position ${seconds}${NBSP}s, à pleine force.`;
+  }
+  const done = run ? analysed : 0;
+  const total = run ? analysed - run.done + run.total : 0;
+  $('analysis-progress').hidden = !run;
+  $('analysis-bar').style.width = run ? `${(done / Math.max(1, total)) * 100}%` : '0';
+  $('analysis-count').textContent = run
+    ? `${done} / ${total} positions`
+    : complete ? `Partie analysée (${seconds}${NBSP}s par position)` : '';
+
+  // Décompte des coups marqués, par joueur.
+  const tally = $('tally');
+  const counts = { [view.player]: [0, 0, 0], [other(view.player)]: [0, 0, 0] };
+  let judgedAny = false;
+  for (let ply = 1; ply <= count; ply++) {
+    if (!view.analysis.has(ply)) continue;
+    judgedAny = true;
+    const judged = judgement(ply);
+    if (judged) counts[moverOf(ply - 1)][JUDGEMENTS.indexOf(judged)] += 1;
+  }
+  tally.hidden = !judgedAny;
+  if (judgedAny) {
+    const cells = ['<span></span>'];
+    for (const judged of [...JUDGEMENTS].reverse()) {
+      cells.push(`<span class="head ${judged.kind}" title="${judged.plural}">${judged.sign}</span>`);
+    }
+    for (const [color, name] of [[view.player, 'Toi'], [other(view.player), 'Prime']]) {
+      cells.push(`<span class="who-row">${name}</span>`);
+      for (const value of [...counts[color]].reverse()) cells.push(`<span>${value}</span>`);
+    }
+    tally.innerHTML = cells.join('');
+  }
+
+  // Le coup montré : son jugement et le meilleur coup de la position.
+  const box = $('analysis-move');
+  const shown = view.cursor === null ? count : view.cursor;
+  const entry = view.analysis.get(shown);
+  const parts = [];
+  const judged = shown > 0 && judgement(shown);
+  if (judged) {
+    const before = view.analysis.get(shown - 1);
+    parts.push(`<strong>${moveLabel(shown)}${judged.sign}</strong>${NBSP}: ${judged.name}. Il fallait ${fan(before.san)}.`);
+  }
+  const best = bestMove();
+  if (best && entry) {
+    parts.push(`Meilleur coup ici${NBSP}: <strong>${fan(entry.san)}</strong> (${evalLabel(entry.eval)}).`);
+  }
+  box.hidden = !parts.length;
+  box.innerHTML = parts.join('<br>');
+}
+
 // ——— Flèches et cercles ———
 
 // Centre d'une case, dans le repère de l'échiquier affiché (8 sur 8).
@@ -1484,10 +1702,22 @@ function squareCenter(square) {
   return [col + 0.5, row + 0.5];
 }
 
+// Meilleur coup de la position montrée, d'après l'analyse : en revoyant la
+// partie, ou une fois la partie finie.
+function bestMove() {
+  const state = view.state;
+  if (!state || view.optimistic || (view.cursor === null && state.status === 'playing')) return null;
+  const entry = view.analysis.get(view.cursor === null ? state.uci.length : view.cursor);
+  return entry ? entry.best : null;
+}
+
 function renderMarks() {
   const svg = $('marks');
   const parts = [];
-  for (const [key, color] of view.marks) {
+  const marks = [...view.marks];
+  const best = bestMove();
+  if (best && !view.marks.has(best.slice(0, 4))) marks.unshift([best.slice(0, 4), 'blue']);
+  for (const [key, color] of marks) {
     if (key.length === 2) {
       const [x, y] = squareCenter(key);
       parts.push(`<circle class="${color}" cx="${x}" cy="${y}" r="0.44" stroke-width="0.08"/>`);
@@ -1581,6 +1811,8 @@ async function newGame(fen = null) {
   view.optimistic = null;
   view.optimisticMove = null;
   view.flagged = null;
+  view.analysis = new Map();
+  view.analyzing = null;
   view.clockAtStart = settings.clock;
   const cadence = cadenceOf(settings.clock);
   view.clocks = cadence ? [[cadence.base, cadence.base]] : [];
@@ -1605,6 +1837,8 @@ async function resume(game) {
   view.evals = new Map(game.evals || []);
   view.startFen = game.start || null;
   view.flagged = null;
+  view.analysis = new Map((game.analysis || []).map(([ply, entry, best, san, result]) => [ply, { eval: entry, best, san, result }]));
+  view.analyzing = null;
   view.clockAtStart = game.clock || 'none';
   view.clocks = view.clockAtStart === 'none' ? [] : game.clocks.map((pair) => [...pair]);
   let state = await reset();
@@ -1776,6 +2010,10 @@ async function undo() {
   view.cursor = null;
   view.flagged = null;
   if (view.clockAtStart !== 'none') view.clocks.length = keep + 1;
+  view.analyzing = null;
+  for (const ply of [...view.analysis.keys()]) {
+    if (ply > keep) view.analysis.delete(ply);
+  }
   $('promotion').hidden = true;
   let state;
   if (view.thinking || view.engine.broken) {
@@ -2096,6 +2334,7 @@ function bindControls() {
     render();
   });
   $('copy-pgn').addEventListener('click', () => copy(pgn(), $('copy-pgn')));
+  $('analyze').addEventListener('click', () => (view.analyzing ? stopAnalysis() : analyzeGame()));
   $('nav-first').addEventListener('click', () => goTo(0));
   $('nav-prev').addEventListener('click', () => goTo((view.cursor === null ? view.state.uci.length : view.cursor) - 1));
   $('nav-next').addEventListener('click', () => goTo((view.cursor === null ? Infinity : view.cursor) + 1));

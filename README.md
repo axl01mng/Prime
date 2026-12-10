@@ -456,6 +456,11 @@ propre version précédente ne se retrouve qu'en partie contre un autre moteur.
   Burnett, en SVG dans la page, au lieu de caractères Unicode : elles ne
   dépendent plus des polices du système (voir
   [Jouer dans le navigateur](#jouer-dans-le-navigateur)).
+- **Page enrichie** : la page joue aussi à la pendule (de 3+2 à 15+10),
+  analyse la partie finie et y marque les imprécisions, erreurs et gaffes,
+  revoit la partie coup par coup, en trace la courbe d'évaluation, montre
+  les flèches et cercles tracés au clic droit, et part au besoin d'une
+  position FEN ; elle a des sons et trois échiquiers au choix.
 - **Signature vérifiée** : l'intégration continue compare la signature du
   benchmark de recherche à celle du dépôt sur les trois systèmes
   (16 131 533 nœuds en v1.4).
@@ -559,14 +564,24 @@ s'affichent de la même façon sur tous les systèmes.
 - **Jouer** : un coup se joue en cliquant sur la pièce puis sur sa case
   d'arrivée (les coups possibles sont marqués), en la faisant glisser, ou au
   clavier ; pour une promotion, la page demande la pièce. Prime répond après
-  avoir réfléchi le temps choisi. Un clic droit trace un cercle sur une case,
+  avoir réfléchi le temps choisi, ou selon sa pendule. Un clic droit trace un
+  cercle sur une case,
   ou une flèche jusqu'à la case où il est relâché (en rouge avec Maj) ; un
   clic gauche les efface.
 - **Régler** : dans l'onglet « Réglages », son camp (blancs, noirs ou au
-  hasard), le niveau de Prime, de 0 à 20, avec sa force en points Elo, son
-  temps de réflexion par coup (de 0,5 à 10 s), son livre d'ouvertures,
-  l'évaluation (barre et courbe), les sons et l'échiquier (vert, bois ou
-  bleu).
+  hasard), le niveau de Prime, de 0 à 20, avec sa force en points Elo, la
+  pendule, son temps de réflexion par coup sans pendule (de 0,5 à 10 s), son
+  livre d'ouvertures, l'évaluation (barre et courbe), les sons et
+  l'échiquier (vert, bois ou bleu).
+- **Jouer à la pendule** : avec une cadence (3+2, 5+3, 10+5 ou 15+10 :
+  minutes par joueur, plus secondes gagnées à chaque coup), chaque camp a sa
+  pendule à côté de son nom, et celle du camp au trait tourne. Prime gère son
+  temps comme dans une partie UCI (voir
+  [Gestion du temps](#gestion-du-temps)) ; son temps de réflexion est
+  décompté de sa pendule. Le temps écoulé perd la partie, ou la rend nulle si
+  l'adversaire ne peut plus mater (roi seul, ou roi et un fou ou un
+  cavalier). Une reprise de coup remet les pendules à leur état d'avant ; le
+  PGN copié donne la cadence (balise `TimeControl`).
 - **Suivre** : pendant que Prime réfléchit, la page montre sa profondeur,
   son évaluation et sa vitesse ; ensuite, son coup et ce qu'il en pense. Une
   barre à gauche de l'échiquier montre son évaluation du point de vue des
@@ -579,13 +594,24 @@ s'affichent de la même façon sur tous les systèmes.
 - **Revenir en arrière** : « Reprendre » annule le dernier coup du joueur
   (et la réponse de Prime), même pendant la réflexion de Prime, qui
   s'interrompt.
-- **Garder la partie** : la partie en cours et les réglages survivent à un
+- **Garder la partie** : la partie en cours, avec ses pendules et son
+  analyse, et les réglages survivent à un
   rechargement de la page ; la partie se copie au format PGN, la position au
   format FEN, pour une analyse ailleurs.
 - **Revoir la partie** : un clic sur un coup de la liste, les boutons sous
   elle ou les touches ←, →, Origine et Fin montrent une position passée,
   avec l'évaluation qu'en avait Prime, sans rien reprendre ; Fin, ou un clic
   sur l'échiquier, ramène à la position actuelle.
+- **Analyser la partie** : « Analyser la partie » fait chercher Prime, à
+  pleine force, 0,4 s sur chaque position de la partie (une trentaine de
+  secondes pour 40 coups). D'après ses évaluations, traduites en chances de
+  gain, un coup qui en fait perdre au moins 5 % est une imprécision (?!),
+  10 % une erreur (?) et 15 % une gaffe (??) : les signes s'affichent dans
+  la liste des coups et sur la courbe, et un tableau les compte pour chaque
+  joueur. En revoyant la partie, une flèche bleue montre le meilleur coup de
+  la position, et le panneau dit ce qu'il fallait jouer à la place d'un coup
+  marqué. L'analyse s'arrête à la demande et se complète ensuite ; avec une
+  pendule, elle attend la fin de la partie.
 - **Partir d'une position** : un FEN collé dans les réglages lance une
   partie depuis cette position, avec le camp choisi ; le PGN copié la donne
   (balises `SetUp` et `FEN`).
