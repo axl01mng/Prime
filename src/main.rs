@@ -92,6 +92,15 @@ fn main() -> ExitCode {
         Some("train") => cmd_train(rest),
         Some("syzygy") => cmd_syzygy(rest),
         Some("book") => cmd_book(rest),
+        // Réglage automatique : les paramètres de la recherche au format
+        // d'OpenBench, pour tournament/spsa.mjs.
+        #[cfg(feature = "tune")]
+        Some("spsa") => {
+            for param in prime::search::params::PARAMS {
+                println!("{}", param.spsa_line());
+            }
+            ExitCode::SUCCESS
+        }
         Some("help" | "--help" | "-h") => {
             println!("{ENGINE_NAME} {ENGINE_VERSION}\n\n{USAGE}");
             ExitCode::SUCCESS

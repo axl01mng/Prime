@@ -128,6 +128,7 @@
 //! l'atteint donne mat.
 
 pub mod ordering;
+pub mod params;
 pub mod see;
 pub mod tt;
 
@@ -137,7 +138,7 @@ mod tests;
 use std::cmp::Reverse;
 use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -424,28 +425,46 @@ const LMR_MIN_MOVES: usize = 3;
 
 /// Réduction de profondeur du coup tranquille n° `move_number` (compté à
 /// partir de 1) d'un nœud de profondeur `depth` : `0,75 + ln(depth) ×
-/// ln(move_number) / 2,25` demi-coups, arrondi vers le bas, un de moins sur
-/// la variante principale. Elle grandit lentement avec la profondeur et le
-/// rang du coup, et laisse toujours au moins un demi-coup à chercher.
+/// ln(move_number) / 2,25` demi-coups (paramètres [`params::lmr_base`] et
+/// [`params::lmr_divisor`]), arrondi vers le bas, un de moins sur la
+/// variante principale. Elle grandit lentement avec la profondeur et le rang
+/// du coup, et laisse toujours au moins un demi-coup à chercher.
 fn late_move_reduction(depth: u32, move_number: usize, pv_node: bool) -> u32 {
-    static TABLE: OnceLock<[[u8; 64]; 64]> = OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        let mut table = [[0; 64]; 64];
-        for (depth, row) in table.iter_mut().enumerate().skip(1) {
-            for (number, reduction) in row.iter_mut().enumerate().skip(1) {
-                let ln = |x: usize| (x as f64).ln();
-                *reduction = (0.75 + ln(depth) * ln(number) / 2.25) as u8;
+    let (depth_index, number_index) = ((depth as usize).min(63), move_number.min(63));
+    // Réglage : les paramètres peuvent changer, la formule est recalculée.
+    #[cfg(feature = "tune")]
+    let reduction = u32::from(reduction_formula(depth_index, number_index));
+    #[cfg(not(feature = "tune"))]
+    let reduction = {
+        static TABLE: std::sync::OnceLock<[[u8; 64]; 64]> = std::sync::OnceLock::new();
+        let table = TABLE.get_or_init(|| {
+            let mut table = [[0; 64]; 64];
+            for (depth, row) in table.iter_mut().enumerate().skip(1) {
+                for (number, reduction) in row.iter_mut().enumerate().skip(1) {
+                    *reduction = reduction_formula(depth, number);
+                }
             }
-        }
-        table
-    });
-    let reduction = u32::from(table[(depth as usize).min(63)][move_number.min(63)]);
+            table
+        });
+        u32::from(table[depth_index][number_index])
+    };
     let reduction = if pv_node {
         reduction.saturating_sub(1)
     } else {
         reduction
     };
     reduction.min(depth.saturating_sub(2))
+}
+
+/// Réduction de base de [`late_move_reduction`], sans les bornes.
+fn reduction_formula(depth: usize, number: usize) -> u8 {
+    if depth == 0 || number == 0 {
+        return 0;
+    }
+    let ln = |x: usize| (x as f64).ln();
+    let base = f64::from(params::lmr_base()) / 100.0;
+    let divisor = f64::from(params::lmr_divisor()) / 100.0;
+    (base + ln(depth) * ln(number) / divisor) as u8
 }
 
 /// Réduction de l'élagage par coup nul, demi-coup du coup nul compris :
@@ -460,36 +479,26 @@ fn null_move_reduction(depth: u32, margin: Value) -> u32 {
 /// Évaluation statique absente : le camp au trait est en échec.
 const NO_EVAL: Value = -INFINITY;
 
-/// Élagage des positions trop belles : profondeur maximale, et marge par
-/// demi-coup restant.
-const RFP_MAX_DEPTH: u32 = 8;
-const RFP_MARGIN: Value = 75;
+// Les marges des élagages, la formule de réduction des coups tardifs et la
+// fenêtre d'aspiration initiale sont des paramètres réglables : voir
+// [`params`].
 
-/// Élagage des coups tranquilles sans espoir : profondeur maximale, marge de
-/// base et marge par demi-coup restant.
+/// Élagage des positions trop belles : profondeur maximale.
+const RFP_MAX_DEPTH: u32 = 8;
+
+/// Élagage des coups tranquilles sans espoir : profondeur maximale.
 const FUTILITY_MAX_DEPTH: u32 = 6;
-const FUTILITY_BASE: Value = 90;
-const FUTILITY_MARGIN: Value = 60;
 
 /// Élagage des coups tranquilles tardifs : profondeur maximale.
 const LMP_MAX_DEPTH: u32 = 8;
 
-/// Élagage des coups qui perdent du matériel : profondeur maximale, et perte
-/// tolérée par demi-coup restant (coups tranquilles) ou par carré de la
-/// profondeur restante (prises).
+/// Élagage des coups qui perdent du matériel : profondeur maximale.
 const SEE_PRUNING_MAX_DEPTH: u32 = 8;
-const SEE_QUIET_MARGIN: Value = 64;
-const SEE_TACTICAL_MARGIN: Value = 20;
-
-/// Quiescence : marge ajoutée à la valeur de la pièce prise, en deçà de
-/// laquelle la prise ne peut pas ramener le score jusqu'à alpha.
-const DELTA_MARGIN: Value = 200;
 
 /// Fenêtre d'aspiration : profondeur à partir de laquelle la racine est
-/// cherchée dans une fenêtre étroite, demi-largeur initiale de la fenêtre, et
-/// demi-largeur au-delà de laquelle la fenêtre redevient complète.
+/// cherchée dans une fenêtre étroite, et demi-largeur au-delà de laquelle la
+/// fenêtre redevient complète.
 const ASPIRATION_MIN_DEPTH: u32 = 4;
-const ASPIRATION_WINDOW: Value = 20;
 const ASPIRATION_MAX_WINDOW: Value = 1000;
 
 /// Profondeur minimale pour réduire d'un demi-coup un nœud que la table ne
@@ -501,10 +510,6 @@ const IIR_MIN_DEPTH: u32 = 4;
 /// atteindre pour que le coup de la table ne soit pas « singulier ».
 const SINGULAR_MIN_DEPTH: u32 = 8;
 const SINGULAR_MARGIN: Value = 2;
-
-/// Note d'historique qui vaut un demi-coup de réduction en plus (note
-/// négative) ou en moins (note positive), dans la limite de deux.
-const LMR_HISTORY_STEP: i32 = 8192;
 
 /// Nombre de coups tranquilles examinés à la profondeur `depth` avant
 /// d'élaguer les suivants : `(3 + depth²) / 2`, le double quand
@@ -1247,7 +1252,7 @@ impl<'a> Worker<'a> {
     fn search_root(&mut self, board: &mut Board, depth: u32) -> Option<Value> {
         self.seldepth = 0;
         self.root_depth = depth;
-        let mut window = ASPIRATION_WINDOW;
+        let mut window = params::aspiration_window();
         let (mut alpha, mut beta) = match self.previous_score {
             Some(score) if depth >= ASPIRATION_MIN_DEPTH && !is_decisive(score) => {
                 (score - window, score + window)
@@ -1634,7 +1639,7 @@ impl<'a> Worker<'a> {
             && excluded.is_none()
             && depth <= RFP_MAX_DEPTH
             && !is_decisive(beta)
-            && eval - RFP_MARGIN * (depth - u32::from(improving)) as Value >= beta
+            && eval - params::rfp_margin() * (depth - u32::from(improving)) as Value >= beta
         {
             return (eval + beta) / 2;
         }
@@ -1750,15 +1755,16 @@ impl<'a> Worker<'a> {
                 // cherché.
                 if quiet
                     && depth <= FUTILITY_MAX_DEPTH
-                    && eval + FUTILITY_BASE + FUTILITY_MARGIN * depth as Value <= alpha
+                    && eval + params::futility_base() + params::futility_margin() * depth as Value
+                        <= alpha
                 {
                     continue;
                 }
                 // Un coup qui perd trop de matériel n'est pas cherché.
                 let tolerated = if quiet {
-                    SEE_QUIET_MARGIN * depth as Value
+                    params::see_quiet_margin() * depth as Value
                 } else {
-                    SEE_TACTICAL_MARGIN * (depth * depth) as Value
+                    params::see_tactical_margin() * (depth * depth) as Value
                 };
                 if depth <= SEE_PRUNING_MAX_DEPTH && !see_ge(board, mv, -tolerated) {
                     continue;
@@ -1777,7 +1783,7 @@ impl<'a> Worker<'a> {
             {
                 let history = self.history_view(ply).quiet_score(board, mv);
                 let reduction = late_move_reduction(depth, searched + 1, pv_node) as i32
-                    - (history / LMR_HISTORY_STEP).clamp(-2, 2);
+                    - (history / params::lmr_history_step()).clamp(-2, 2);
                 reduction.clamp(0, depth as i32 - 2) as u32
             } else {
                 0
@@ -1942,7 +1948,7 @@ impl<'a> Worker<'a> {
         for mv in picker {
             if prune_moves {
                 if mv.promotion().is_none()
-                    && stand_pat + captured_value(board, mv) + DELTA_MARGIN <= alpha
+                    && stand_pat + captured_value(board, mv) + params::delta_margin() <= alpha
                 {
                     continue;
                 }

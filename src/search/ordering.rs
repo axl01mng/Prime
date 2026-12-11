@@ -299,10 +299,13 @@ impl<'a> HistoryView<'a> {
 }
 
 /// Bonus d'historique d'une coupure à la profondeur `depth` : 16 × depth²,
-/// plafonné à 1024 (profondeur 8).
+/// plafonné à 1024 (profondeur 8) ; paramètres
+/// [`super::params::history_bonus_scale`] et
+/// [`super::params::history_bonus_max`].
 #[inline]
 fn history_bonus(depth: u32) -> i32 {
-    (16 * depth * depth).min(1024) as i32
+    let depth = depth as i32;
+    (super::params::history_bonus_scale() * depth * depth).min(super::params::history_bonus_max())
 }
 
 /// Note d'un coup : plus elle est haute, plus tôt il est essayé.

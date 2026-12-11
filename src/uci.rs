@@ -400,6 +400,11 @@ impl<W: Write + Send + 'static> UciEngine<W> {
             "option name SyzygyProbeLimit type spin default {} min 0 max {MAX_SYZYGY_PROBE_LIMIT}",
             defaults.probe_limit
         ));
+        // Réglage automatique : les paramètres de la recherche.
+        #[cfg(feature = "tune")]
+        for param in crate::search::params::PARAMS {
+            self.send(&param.uci_option());
+        }
         self.send("uciok");
     }
 
@@ -529,6 +534,17 @@ impl<W: Write + Send + 'static> UciEngine<W> {
                 )),
             }
         } else {
+            #[cfg(feature = "tune")]
+            if let Some(param) = crate::search::params::find(name) {
+                match value.and_then(|value| value.parse::<i32>().ok()) {
+                    Some(value) => param.set(value),
+                    None => self.send(&format!(
+                        "info string invalid value for {} ({} to {})",
+                        param.name, param.min, param.max
+                    )),
+                }
+                return;
+            }
             self.send(&format!("info string unknown option: {name}"));
         }
     }
