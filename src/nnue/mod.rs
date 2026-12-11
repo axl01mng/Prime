@@ -35,6 +35,16 @@
 //! poids flottants sont bornés à ±[`WEIGHT_LIMIT`] pendant l'entraînement : ainsi,
 //! aucun calcul en entiers ne peut déborder.
 //!
+//! # Calcul vectoriel
+//!
+//! Les boucles des accumulateurs et de la sortie sont écrites pour que le
+//! compilateur les traduise en instructions vectorielles, qui traitent
+//! plusieurs neurones à la fois. Sur x86-64, l'exécutable contient deux
+//! versions de ces boucles : l'une pour tous les processeurs (128 bits à la
+//! fois), l'autre pour ceux qui connaissent AVX2 (256 bits), choisie au
+//! moment de l'exécution. Les calculs sont les mêmes, en entiers : les deux
+//! versions donnent exactement les mêmes évaluations.
+//!
 //! Le réseau utilisé par défaut est intégré à l'exécutable
 //! (`nets/prime.nnue`).
 
@@ -269,7 +279,26 @@ impl Network {
 
     /// Accumulateurs de la position qui suit `delta`, déduits de ceux de la
     /// position précédente.
+    #[inline]
     fn update(&self, prev: &Accumulator, delta: &Delta, next: &mut Accumulator) {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY : le processeur connaît les instructions AVX2.
+            return unsafe { self.update_avx2(prev, delta, next) };
+        }
+        self.update_portable(prev, delta, next)
+    }
+
+    /// [`Network::update`] en instructions AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn update_avx2(&self, prev: &Accumulator, delta: &Delta, next: &mut Accumulator) {
+        self.update_portable(prev, delta, next)
+    }
+
+    /// [`Network::update`] pour tous les processeurs.
+    #[inline(always)]
+    fn update_portable(&self, prev: &Accumulator, delta: &Delta, next: &mut Accumulator) {
         for side in 0..2 {
             let src = &prev.values[side];
             let dst = &mut next.values[side];
@@ -287,7 +316,26 @@ impl Network {
 
     /// Évaluation, du point de vue du camp au trait `stm`, de la position
     /// dont `acc` est l'accumulateur.
+    #[inline]
     pub fn output(&self, acc: &Accumulator, stm: Color) -> Value {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY : le processeur connaît les instructions AVX2.
+            return unsafe { self.output_avx2(acc, stm) };
+        }
+        self.output_portable(acc, stm)
+    }
+
+    /// [`Network::output`] en instructions AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn output_avx2(&self, acc: &Accumulator, stm: Color) -> Value {
+        self.output_portable(acc, stm)
+    }
+
+    /// [`Network::output`] pour tous les processeurs.
+    #[inline(always)]
+    fn output_portable(&self, acc: &Accumulator, stm: Color) -> Value {
         let us = &acc.values[stm.index()];
         let them = &acc.values[1 - stm.index()];
         // Activations au carré : échelle QA², ramenée à QA × QB après
