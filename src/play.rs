@@ -16,7 +16,7 @@
 //! | `state` | rien : l'état de la partie seulement |
 //! | `about` | rien : la version de Prime et la force de chaque niveau |
 //!
-//! `about` répond `{"name":"Prime","version":"1.4.0","max_level":20,
+//! `about` répond `{"name":"Prime","version":"1.5.0","max_level":20,
 //! "elo":[380,…]}`, la force en points Elo des niveaux 0 à 19
 //! ([`ELO_OF_LEVEL`]). `analyze` répond `{"ply":12,"best":"g1f3",
 //! "san":"Nf3","depth":14,"score":"cp 31"}`, le meilleur coup et le score
