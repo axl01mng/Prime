@@ -915,31 +915,35 @@ mod tests {
 
     #[test]
     fn uci_identifies_the_engine_and_its_options() {
-        assert_eq!(
-            run(&["uci"]),
-            [
-                format!("id name Prime {ENGINE_VERSION}"),
-                format!("id author {ENGINE_AUTHOR}"),
-                "option name Hash type spin default 16 min 1 max 4096".to_string(),
-                "option name Clear Hash type button".to_string(),
-                "option name Threads type spin default 1 min 1 max 256".to_string(),
-                "option name MultiPV type spin default 1 min 1 max 256".to_string(),
-                "option name Skill Level type spin default 20 min 0 max 20".to_string(),
-                "option name UCI_LimitStrength type check default false".to_string(),
-                format!(
-                    "option name UCI_Elo type spin default {MIN_ELO} min {MIN_ELO} max {MAX_ELO}"
-                ),
-                "option name Move Overhead type spin default 30 min 0 max 5000".to_string(),
-                "option name Use NNUE type check default true".to_string(),
-                "option name OwnBook type check default false".to_string(),
-                "option name Book File type string default <empty>".to_string(),
-                "option name SyzygyPath type string default <empty>".to_string(),
-                "option name SyzygyProbeDepth type spin default 1 min 1 max 100".to_string(),
-                "option name Syzygy50MoveRule type check default true".to_string(),
-                "option name SyzygyProbeLimit type spin default 7 min 0 max 7".to_string(),
-                "uciok".to_string(),
-            ]
+        let mut expected = vec![
+            format!("id name Prime {ENGINE_VERSION}"),
+            format!("id author {ENGINE_AUTHOR}"),
+            "option name Hash type spin default 16 min 1 max 4096".to_string(),
+            "option name Clear Hash type button".to_string(),
+            "option name Threads type spin default 1 min 1 max 256".to_string(),
+            "option name MultiPV type spin default 1 min 1 max 256".to_string(),
+            "option name Skill Level type spin default 20 min 0 max 20".to_string(),
+            "option name UCI_LimitStrength type check default false".to_string(),
+            format!("option name UCI_Elo type spin default {MIN_ELO} min {MIN_ELO} max {MAX_ELO}"),
+            "option name Move Overhead type spin default 30 min 0 max 5000".to_string(),
+            "option name Use NNUE type check default true".to_string(),
+            "option name OwnBook type check default false".to_string(),
+            "option name Book File type string default <empty>".to_string(),
+            "option name SyzygyPath type string default <empty>".to_string(),
+            "option name SyzygyProbeDepth type spin default 1 min 1 max 100".to_string(),
+            "option name Syzygy50MoveRule type check default true".to_string(),
+            "option name SyzygyProbeLimit type spin default 7 min 0 max 7".to_string(),
+        ];
+        // Compilé pour le réglage, le moteur offre aussi les paramètres de la
+        // recherche.
+        #[cfg(feature = "tune")]
+        expected.extend(
+            crate::search::params::PARAMS
+                .iter()
+                .map(|param| param.uci_option()),
         );
+        expected.push("uciok".to_string());
+        assert_eq!(run(&["uci"]), expected);
     }
 
     #[test]
