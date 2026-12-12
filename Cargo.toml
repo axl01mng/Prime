@@ -12,6 +12,11 @@ repository = "https://github.com/axl01mng/Prime"
 # Aucune dépendance : le moteur n'utilise que la bibliothèque standard.
 [dependencies]
 
+[features]
+# Paramètres de la recherche réglables par options UCI, pour le réglage
+# automatique (tournament/spsa.mjs) : `cargo build --release --features tune`.
+tune = []
+
 [profile.release]
 opt-level = 3
 lto = true

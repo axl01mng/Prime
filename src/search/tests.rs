@@ -1,5 +1,6 @@
 use super::*;
 use crate::perft::REFERENCE_POSITIONS;
+use std::sync::OnceLock;
 
 fn board(fen: &str) -> Board {
     Board::from_fen(fen).unwrap_or_else(|err| panic!("{fen} : {err}"))
