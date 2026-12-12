@@ -1,5 +1,6 @@
 //! Paramètres réglables de la recherche : marges des élagages, formule de
-//! réduction des coups tardifs, fenêtre d'aspiration, bonus d'historique.
+//! réduction des coups tardifs, fenêtre d'aspiration, bonus d'historique,
+//! marges des extensions singulières.
 //!
 //! Dans l'exécutable ordinaire, chacun est une constante, et le compilateur
 //! le traite comme tel. Compilé avec `--features tune`, Prime offre chacun
@@ -89,6 +90,14 @@ params! {
     history_bonus_scale, "HistoryBonusScale", 16, 4..=64, 2;
     /// Bonus d'historique d'une coupure : plafond.
     history_bonus_max, "HistoryBonusMax", 1024, 256..=4096, 100;
+    /// Extension singulière : marge sous le score de la table, en seizièmes
+    /// de centipion par demi-coup de profondeur, que les autres coups doivent
+    /// atteindre pour que le coup de la table ne soit pas singulier.
+    singular_margin, "SingularMargin", 32, 8..=96, 4;
+    /// Extension double : marge supplémentaire sous laquelle les autres coups
+    /// doivent rester pour que le coup de la table soit cherché deux
+    /// demi-coups plus loin.
+    double_extension_margin, "DoubleExtensionMargin", 15, 0..=60, 3;
 }
 
 /// Un paramètre réglable : son option UCI, ses bornes, sa valeur courante.
