@@ -502,6 +502,12 @@ const IIR_MIN_DEPTH: u32 = 4;
 const SINGULAR_MIN_DEPTH: u32 = 8;
 const SINGULAR_MARGIN: Value = 2;
 
+/// Extension double : marge supplémentaire sous laquelle les autres coups
+/// doivent rester pour que le coup de la table soit cherché deux demi-coups
+/// plus loin, et nombre de ces extensions doubles au plus sur une ligne.
+const DOUBLE_EXTENSION_MARGIN: Value = 15;
+const MAX_DOUBLE_EXTENSIONS: u32 = 6;
+
 /// Note d'historique qui vaut un demi-coup de réduction en plus (note
 /// négative) ou en moins (note positive), dans la limite de deux.
 const LMR_HISTORY_STEP: i32 = 8192;
@@ -988,6 +994,8 @@ struct Worker<'a> {
     /// le coup de la table, pendant la recherche qui teste s'il est
     /// singulier.
     excluded: [Option<Move>; MAX_PLY],
+    /// Extensions doubles sur la ligne en cours.
+    double_extensions: u32,
     /// Profondeur de l'itération en cours.
     root_depth: u32,
     /// Score de la dernière itération achevée, centre de la fenêtre
@@ -1043,6 +1051,7 @@ impl<'a> Worker<'a> {
             evals: [NO_EVAL; MAX_PLY],
             played: [None; MAX_PLY],
             excluded: [None; MAX_PLY],
+            double_extensions: 0,
             root_depth: 0,
             previous_score: None,
             nodes: 0,
@@ -1675,10 +1684,14 @@ impl<'a> Worker<'a> {
         // Extension singulière : si le coup de la table, connu pour un score
         // au moins égal à s, est le seul à l'atteindre (une recherche moins
         // profonde sans lui reste sous s moins une marge), c'est un coup
-        // forcé, cherché un demi-coup plus loin. Si au contraire un autre coup
-        // dépasse bêta même avec cette marge, le nœud est coupé : deux coups
-        // au moins réfutent la ligne (« multi-cut »).
-        let mut singular = false;
+        // forcé, cherché un demi-coup plus loin ; deux, hors de la variante
+        // principale, si les autres coups restent loin sous s. Si au contraire
+        // un autre coup dépasse bêta même avec cette marge, le nœud est
+        // coupé : deux coups au moins réfutent la ligne (« multi-cut »). Si
+        // le coup de la table n'est pas singulier mais que son score dépasse
+        // bêta, il est cherché un demi-coup moins loin : d'autres coups
+        // devraient couper aussi.
+        let mut singular_extension = 0;
         if let (Some(tt_move), Some(hit)) = (tt_move, tt_hit) {
             if self.extensions
                 && ply > 0
@@ -1704,9 +1717,18 @@ impl<'a> Worker<'a> {
                 }
                 self.pv.clear(ply);
                 if score < singular_beta {
-                    singular = true;
+                    singular_extension = if !pv_node
+                        && score < singular_beta - DOUBLE_EXTENSION_MARGIN
+                        && self.double_extensions < MAX_DOUBLE_EXTENSIONS
+                    {
+                        2
+                    } else {
+                        1
+                    };
                 } else if singular_beta >= beta {
                     return singular_beta;
+                } else if hit.score >= beta {
+                    singular_extension = -1;
                 }
             }
         }
@@ -1783,16 +1805,26 @@ impl<'a> Worker<'a> {
                 0
             };
             // Un coup qui donne échec est cherché un demi-coup plus loin :
-            // la réponse est forcée, et la menace doit être tirée au clair ;
-            // de même pour un coup singulier. Pas au-delà du double de la
-            // profondeur de l'itération, pour que les suites d'échecs ne
-            // prolongent pas la recherche sans fin.
-            let extension = u32::from(
-                self.extensions
-                    && (gives_check || (singular && tt_move == Some(mv)))
-                    && ply < 2 * self.root_depth as usize,
-            );
-            let new_depth = depth - 1 + extension;
+            // la réponse est forcée, et la menace doit être tirée au clair.
+            // Le coup de la table reçoit en plus son extension singulière.
+            // Pas d'extension au-delà du double de la profondeur de
+            // l'itération, pour que les suites d'échecs ne prolongent pas la
+            // recherche sans fin.
+            let mut extension = if !self.extensions {
+                0
+            } else if tt_move == Some(mv) && singular_extension > 0 {
+                singular_extension
+            } else if tt_move == Some(mv) {
+                singular_extension + i32::from(gives_check)
+            } else {
+                i32::from(gives_check)
+            };
+            if extension > 0 && ply >= 2 * self.root_depth as usize {
+                extension = 0;
+            }
+            let new_depth = (depth as i32 - 1 + extension).max(0) as u32;
+            let double = extension == 2;
+            self.double_extensions += u32::from(double);
             self.played[ply] = Some(PieceTo::of(board, mv));
             self.make_move(board, mv);
             let score = if searched == 0 {
@@ -1803,8 +1835,13 @@ impl<'a> Worker<'a> {
                 // ne font pas mieux qu'alpha. Après un ordre d'arrêt, le score
                 // n'a plus de sens : aucune nouvelle recherche, qui compterait
                 // des nœuds en trop.
-                let mut score =
-                    -self.negamax(board, new_depth - reduction, ply + 1, -alpha - 1, -alpha);
+                let mut score = -self.negamax(
+                    board,
+                    new_depth.saturating_sub(reduction),
+                    ply + 1,
+                    -alpha - 1,
+                    -alpha,
+                );
                 if !self.stopped && score > alpha && reduction > 0 {
                     // Mieux qu'attendu : on vérifie à pleine profondeur.
                     score = -self.negamax(board, new_depth, ply + 1, -alpha - 1, -alpha);
@@ -1817,6 +1854,7 @@ impl<'a> Worker<'a> {
             };
             searched += 1;
             self.unmake_move(board, mv);
+            self.double_extensions -= u32::from(double);
             if self.stopped {
                 return DRAW;
             }
