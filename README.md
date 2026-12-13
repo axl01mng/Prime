@@ -14,12 +14,12 @@ les interfaces graphiques d'échecs, et joue aussi dans le navigateur.
 
 | | |
 |---|---|
-| **Force** | environ 2980 Elo sur l'échelle de Stockfish 19 bridé (`UCI_Elo`) : 33,7 % des points contre Stockfish réglé à 3100, sur 600 parties à 10 s plus 0,1 s par coup |
+| **Force** | environ 2980 Elo sur l'échelle de Stockfish 19 bridé (`UCI_Elo`) pour la v1.4 : 33,7 % des points contre Stockfish réglé à 3100, sur 600 parties à 10 s plus 0,1 s par coup ; la v1.5 gagne environ 61 Elo contre la v1.4 (58,8 % des points sur 600 parties) |
 | **Évaluation** | un réseau de neurones (NNUE) appris sur 70 millions de positions tirées de ses propres parties, par un entraîneur écrit en Rust lui aussi |
-| **Recherche** | alpha-bêta avec table de transposition, élagages, réductions et extensions (dont les extensions singulières), sur un ou plusieurs fils ; temps de réflexion adapté au déroulement de la recherche ; 2,1 millions de nœuds par seconde sur un fil |
+| **Recherche** | alpha-bêta avec table de transposition, élagages, réductions et extensions (dont les extensions singulières, simples, doubles ou négatives), sur un ou plusieurs fils ; temps de réflexion adapté au déroulement de la recherche ; 2,1 millions de nœuds par seconde sur un fil |
 | **Théorie** | tables de finales Syzygy, livre intégré de 40 variantes vérifiées par ses propres recherches, livres Polyglot |
-| **Pour jouer** | 21 niveaux de force, de 410 à 2750 Elo environ, et une page autonome pour jouer dans le navigateur (WebAssembly) |
-| **Code** | 19 600 lignes de Rust sans dépendance, 270 tests, compilé et testé sous Linux, Windows et macOS à chaque envoi |
+| **Pour jouer** | 21 niveaux de force, de 380 à 2810 Elo environ, et une page autonome pour jouer dans le navigateur (WebAssembly) |
+| **Code** | 20 000 lignes de Rust sans dépendance, 272 tests, compilé et testé sous Linux, Windows et macOS à chaque envoi |
 
 ## Version par version
 
@@ -88,6 +88,14 @@ Contre la v1.3, elle marque 75,8 % des points sur 600 parties
 33,7 % des points sur 600 parties : environ 2980 sur cette échelle, 65 Elo
 de plus que la v1.2 et la v1.3. Comme pour la v1.1, le gain mesuré contre sa
 propre version précédente ne se retrouve qu'en partie contre un autre moteur.
+La v1.5 dose les extensions singulières : un coup nettement le seul bon est
+cherché deux demi-coups plus loin, un coup qui coupe déjà un demi-coup moins
+loin. Elle calcule aussi le réseau en AVX2 dans tous les exécutables pour
+PC, et apporte l'outil d'un réglage automatique des paramètres (SPSA) ; des
+sept essais de la recherche, deux ont gagné leur SPRT. Contre la v1.4, elle
+marque 58,8 % des points sur 600 parties (+182 −77 =341), environ +61
+Elo. Elle n'a pas encore été remesurée contre Stockfish : la v1.4 se
+situait vers 2980 sur son échelle.
 
 ## Fonctionnalités
 
@@ -472,6 +480,38 @@ propre version précédente ne se retrouve qu'en partie contre un autre moteur.
   à 19 gagnent de 60 à 220 Elo, et `UCI_Elo` suit la nouvelle table (voir
   [Niveaux de force](#niveaux-de-force)).
 
+### Extensions doubles et réseau en AVX2 (v1.5)
+
+- **Extensions doubles et négatives** : un coup nettement le seul bon de sa
+  position est cherché deux demi-coups plus loin au lieu d'un ; un coup de
+  la table qui n'est pas le seul bon, mais qui coupe déjà, est cherché un
+  demi-coup moins loin (voir [Architecture](#architecture)). Au SPRT,
+  +44 ± 22 Elo.
+- **Réseau en AVX2 pour tous** : l'exécutable pour tout processeur calcule
+  lui aussi le réseau en AVX2 quand le processeur le permet (le choix se
+  fait au lancement), pour exactement les mêmes évaluations : environ 7 %
+  plus rapide, +20 ± 14 Elo au SPRT (voir [Télécharger](#télécharger)).
+- **Réglage automatique** : compilé avec l'option `tune`, Prime offre 14
+  paramètres de la recherche comme options UCI, et `tournament/spsa.mjs` les
+  règle tous ensemble par SPSA ; le réglage lui-même viendra avec la v1.6
+  (voir [Tournois](#tournois)).
+- **Sept essais mesurés** : chaque changement de la recherche a dû gagner
+  son SPRT contre la v1.4, et deux sur sept l'ont gagné ; ProbCut, deux
+  corrections de l'évaluation, des réductions plus fines et un élagage par
+  l'historique ont été écartés (voir [Tournois](#tournois)). Contre la
+  v1.4, la v1.5 marque 58,8 % des points sur 600 parties (+182 −77 =341),
+  environ +61 Elo.
+- **Pas encore remesurée contre Stockfish** : le match prévu a été faussé
+  par un autre programme qui occupait la machine (près d'un tiers des
+  parties perdues au temps) ; la force indiquée en tête reste celle de la
+  v1.4, environ 2980 sur l'échelle de Stockfish, et sera remesurée avec la
+  v1.6.
+- **Signature** : le benchmark de recherche visite 22 244 557 nœuds
+  (16 131 533 en v1.4), les extensions doubles prolongeant les lignes
+  forcées.
+- **Niveaux et livre inchangés** : les niveaux de force et les variantes du
+  livre réservées aux blancs restent ceux mesurés avec la v1.4.
+
 ## Télécharger
 
 Chaque version publiée a sa page sur GitHub
@@ -497,7 +537,11 @@ v1.2 n'avaient que celui de Windows). Depuis la v1.4, Windows et Linux sur
 PC en ont deux : celui marqué `avx2` est compilé pour les processeurs x86-64
 de niveau v3 (AVX2, chez Intel depuis 2013, chez AMD depuis 2015), et
 calcule environ 11 % plus vite ; il ne fonctionne pas sur un processeur plus
-ancien, auquel convient l'autre. Sous Linux et macOS, il faut d'abord
+ancien, auquel convient l'autre. Depuis la v1.5, l'exécutable pour tout
+processeur calcule lui aussi le réseau en AVX2 quand le processeur le
+connaît (le choix se fait au lancement) : environ 7 % plus vite qu'en v1.4
+sur un tel processeur ; celui marqué `avx2` reste compilé tout entier pour
+ces processeurs. Sous Linux et macOS, il faut d'abord
 rendre le fichier exécutable : `chmod +x prime-X.Y.Z-…`. macOS bloque au
 premier lancement les programmes téléchargés qui ne viennent pas d'un
 développeur enregistré auprès d'Apple ; pour l'autoriser :
@@ -637,7 +681,7 @@ uci
 isready
 position startpos moves e2e4 e7e5
 go depth 5
-id name Prime 1.4.0
+id name Prime 1.5.0
 id author Axel Besombes
 option name Hash type spin default 16 min 1 max 4096
 option name Clear Hash type button
@@ -656,11 +700,11 @@ option name Syzygy50MoveRule type check default true
 option name SyzygyProbeLimit type spin default 7 min 0 max 7
 uciok
 readyok
-info depth 1 seldepth 3 score cp 45 nodes 35 nps 402298 hashfull 0 time 0 pv g1f3
-info depth 2 seldepth 4 score cp 29 nodes 124 nps 510288 hashfull 0 time 0 pv g1f3 b8c6
-info depth 3 seldepth 5 score cp 44 nodes 310 nps 693357 hashfull 0 time 0 pv g1f3 g8f6 f1c4
-info depth 4 seldepth 6 score cp 40 nodes 564 nps 968240 hashfull 1 time 0 pv g1f3 g8f6 f3e5 f6e4
-info depth 5 seldepth 8 score cp 62 nodes 1081 nps 1261671 hashfull 1 time 0 pv g1f3 b8c6 f1c4 g8f6 b1c3
+info depth 1 seldepth 3 score cp 45 nodes 35 nps 332699 hashfull 0 time 0 pv g1f3
+info depth 2 seldepth 4 score cp 29 nodes 124 nps 652975 hashfull 0 time 0 pv g1f3 b8c6
+info depth 3 seldepth 5 score cp 44 nodes 310 nps 837611 hashfull 0 time 0 pv g1f3 g8f6 f1c4
+info depth 4 seldepth 6 score cp 40 nodes 564 nps 1140315 hashfull 1 time 0 pv g1f3 g8f6 f3e5 f6e4
+info depth 5 seldepth 8 score cp 62 nodes 1081 nps 1459824 hashfull 1 time 0 pv g1f3 b8c6 f1c4 g8f6 b1c3
 bestmove g1f3
 ```
 
@@ -686,7 +730,7 @@ d'ouvertures est annoncé par `info string book move <coup>`, sans recherche.
 | `setoption name MultiPV value <n>` | nombre de variantes cherchées et annoncées (1 par défaut, de 1 à 256 ; voir [Plusieurs variantes](#plusieurs-variantes)) |
 | `setoption name Skill Level value <n>` | niveau de force, de 0 à 20 (pleine force, par défaut ; voir [Niveaux de force](#niveaux-de-force)) |
 | `setoption name UCI_LimitStrength value <true\|false>` | force réglée par `UCI_Elo` plutôt que par `Skill Level` (non par défaut) |
-| `setoption name UCI_Elo value <elo>` | force visée, en points Elo, quand `UCI_LimitStrength` est activée (410 à 2750) |
+| `setoption name UCI_Elo value <elo>` | force visée, en points Elo, quand `UCI_LimitStrength` est activée (380 à 2810) |
 | `setoption name Move Overhead value <ms>` | marge de temps réservée à chaque coup (30 ms par défaut, de 0 à 5000) |
 | `setoption name Use NNUE value <true\|false>` | évaluation par le réseau de neurones (par défaut) ou par l'évaluation classique |
 | `setoption name OwnBook value <true\|false>` | livre d'ouvertures (désactivé par défaut) : tant que la position y est, un coup de partie est joué sans chercher |
@@ -1391,6 +1435,15 @@ machine) passait de 2,61 s à 2,34 s, soit environ 11 % de mieux. La quiescence 
 mesurée de même avant et après, avait fait passer ce temps de 2,70 s à
 2,61 s, environ 4 % de mieux, pour exactement les mêmes nœuds.
 
+La v1.5 change la recherche : aux mêmes profondeurs, elle visite
+22 244 557 nœuds, 38 % de plus que la v1.4, les extensions doubles
+prolongeant les lignes forcées. Le calcul du réseau en AVX2 dans
+l'exécutable pour tout processeur a été mesuré à part, sur le benchmark de
+la v1.4 (16 131 533 nœuds dans les deux cas), trois fois chacun en
+alternance, pendant qu'un jeu tournait sur la machine : 8,17, 8,12 et
+8,73 s sans lui, 7,57, 7,65 et 7,82 s avec, soit de 8,12 à 7,57 s pour la
+meilleure mesure, environ 7 % de mieux.
+
 **Plusieurs fils.** `prime bench search <fils>` fait la même recherche sur
 plusieurs fils. Deux mesures de la v0.8 pour chaque nombre de fils (totaux du
 benchmark, sur 8 cœurs) :
@@ -1960,6 +2013,52 @@ en place. S'il existe, l'écart de chaque essai est plus petit que ce que
 marge d'avance du coup nul, la SEE des prises, le poids de l'historique
 dans les réductions, et chaque paramètre dans l'autre sens.
 
+**Réglage automatique (v1.5).** Essayer les paramètres un par un coûte cher
+pour des gains trop petits pour être vus. La v1.5 apporte l'outil d'un
+réglage d'ensemble, par SPSA (*simultaneous perturbation stochastic
+approximation*) : à chaque itération, tous les paramètres sont décalés en
+même temps, chacun dans un sens tiré au hasard ; deux copies de Prime, l'une
+décalée dans un sens, l'autre dans l'autre, jouent quelques paires de
+parties, et chaque paramètre avance vers le côté qui a gagné. Chaque
+mini-match est très bruité, mais le bruit se moyenne sur des milliers
+d'itérations, et une itération coûte le même prix quel que soit le nombre de
+paramètres. Compilé avec l'option `tune` (`cargo build --release --features
+tune`), Prime offre 14 paramètres de la recherche comme options UCI, et
+`prime spsa` les décrit au format d'OpenBench (nom, type, valeur, bornes,
+décalage et taux d'apprentissage en fin de réglage) :
+
+```text
+$ prime spsa
+RfpMargin, int, 75, 20, 200, 8, 0.002
+FutilityBase, int, 90, 0, 250, 10, 0.002
+FutilityMargin, int, 60, 20, 200, 8, 0.002
+SeeQuietMargin, int, 64, 10, 200, 8, 0.002
+SeeTacticalMargin, int, 20, 5, 80, 3, 0.002
+DeltaMargin, int, 200, 50, 500, 15, 0.002
+AspirationWindow, int, 20, 5, 80, 3, 0.002
+LmrBase, int, 75, 0, 200, 8, 0.002
+LmrDivisor, int, 225, 120, 400, 12, 0.002
+LmrHistoryStep, int, 8192, 2048, 32768, 800, 0.002
+HistoryBonusScale, int, 16, 4, 64, 2, 0.002
+HistoryBonusMax, int, 1024, 256, 4096, 100, 0.002
+SingularMargin, int, 32, 8, 96, 4, 0.002
+DoubleExtensionMargin, int, 15, 0, 60, 3, 0.002
+```
+
+`tournament/spsa.mjs` (Node.js) mène le réglage, fastchess arbitrant les
+mini-matchs ; il enregistre son état après chaque itération, et la même
+commande reprend un réglage interrompu :
+
+```sh
+prime spsa > params.txt     # l'exécutable compilé avec --features tune
+FASTCHESS=…/fastchess.exe node tournament/spsa.mjs --engine prime.exe \
+    --params params.txt --iterations 2000 --tc 5+0.05 --concurrency 7
+```
+
+Dans l'exécutable ordinaire, les paramètres restent des constantes : il ne
+change pas (même signature du benchmark). Le réglage lui-même, qui demande
+des dizaines de milliers de parties, sera fait sur le réseau de la v1.6.
+
 **Quatrième réseau (v1.4).** Trois réseaux ont été appris sur les parties de
 la v1.3, chacun sur des positions différentes (voir
 [Entraîner le réseau](#entraîner-le-réseau)), et départagés par des SPRT
@@ -2061,6 +2160,73 @@ par un (environ +115 pour le quatrième réseau, +26 pour le cinquième, puis
 +33, +24 et +39 pour la recherche, soit +237) : chaque SPRT s'arrête dès
 qu'il conclut, ce qui surestime un peu les gains, et une partie des gains se
 recouvre.
+
+**Recherche (v1.5).** Sept changements ont été essayés, chacun contre la
+v1.4 (la branche `v1.5` en était alors au commit de la v1.4.0), par un SPRT
+[0, 10] à 5 s plus 0,05 s par coup, 4 à 7 parties à la fois, 2000 parties
+au plus pour les deux premiers puis 4000 ; un essai qui n'a pas conclu
+compte comme un échec. Par exemple, pour les extensions doubles :
+
+```sh
+tournament/match.sh --sprt 0,10 --tc 5+0.05 --games 4000 --concurrency 4 \
+    --name1 singular2 --name2 v15 exp-singular2 v1.5
+```
+
+| essai | parties | score | Elo | verdict |
+|-------|--------:|------:|----:|---------|
+| évaluation corrigée selon la structure de pions | 2000 | +462 −425 =1113 | +6 ± 10 | non conclu |
+| ProbCut | 1800 | +369 −387 =1044 | −3 ± 10 | H0 |
+| évaluation corrigée selon les pions, les pièces mineures et les pièces de chaque camp | 4000 | +930 −873 =2197 | +5 ± 7 | non conclu |
+| réductions plus fines (nœuds qui devraient couper, évaluation qui ne progresse pas) | 2572 | +549 −556 =1467 | −1 ± 9 | H0 |
+| extensions singulières doubles et négatives | 376 | +99 −52 =225 | +44 ± 22 | H1 |
+| élagage des coups tranquilles à l'historique très mauvais | 1775 | +379 −399 =997 | −4 ± 11 | H0 |
+| réseau calculé en AVX2 dans l'exécutable pour tout processeur | 951 | +223 −167 =561 | +20 ± 14 | H1 |
+
+Deux changements sont gardés : les extensions doubles et négatives (voir
+[Architecture](#architecture)), et le calcul du réseau en AVX2, choisi à
+l'exécution quand le processeur le permet (voir [Télécharger](#télécharger)).
+Un arrêt aussi rapide que le leur surestime le gain : +44 et +20 sont sans
+doute flattés, et le match contre la v1.4, plus bas, mesure leur effet
+réel. La correction de l'évaluation, qui ajoute à
+l'évaluation statique l'écart moyen observé entre elle et le score des
+recherches dans des positions semblables, a gagné un peu les deux fois
+(+6 puis +5), sans que 4000 parties suffisent à le prouver ; elle pourra
+être reprise avec des bornes plus fines. ProbCut (une prise qui dépasse
+nettement bêta en quiescence puis à une recherche réduite de 4 demi-coups
+coupe le nœud), les réductions plus fines et l'élagage par l'historique
+n'ont rien apporté. Sept parties ont été perdues au temps, six pendant
+l'essai de la correction complète, quand un jeu occupait toute la machine,
+et une pendant celui de l'élagage par l'historique. Quatre autres essais
+(historique des suites étendu au coup joué quatre demi-coups plus haut,
+historique selon la structure de pions, historique des prises, table de
+transposition par paquets seule) attendent la v1.6.
+
+**La v1.5 contre la v1.4.** Ses deux changements en place, la v1.5 a joué
+600 parties contre la v1.4, sans SPRT, à 10 s plus 0,1 s par coup (début et
+fin de la sortie) :
+
+```text
+$ tournament/match.sh -g 600 -c 6 -t 10+0.1 v1.5 v1.4.0
+Referee:      fastchess
+Match:        v1.5 vs v1.4.0
+Games:        600 at 10+0.1, 6 at a time, hash 16 MB
+…
+Score of v1.5 vs v1.4.0: 182 - 77 - 341  [0.588] 600
+Elo difference: 61.43 +/- 18.18, LOS: 100.00 %, DrawRatio: 56.83 %
+Finished match
+Total Time: 00:39:41 (hours:minutes:seconds)
+…
+Games not ended on the board:
+    328 adjudication
+      1 time forfeit
+```
+
+**+182 −77 =341**, 58,8 % des points, environ +61 ± 18 Elo : à peu près
+la somme des deux gains mesurés par SPRT (+44 et +20), cette fois à la
+cadence des matchs entre versions, deux fois plus lente. Un jeu a occupé
+environ quatre cœurs de la machine pendant le dernier tiers du match ; la
+seule partie perdue au temps, par la v1.5 d'une demi-seconde, date du
+moment où il s'est lancé.
 
 **Contre Stockfish.** Les matchs entre versions mesurent des écarts, pas une
 force. Pour situer la v1.0, elle a affronté Stockfish 19 bridé : avec l'option
@@ -3186,7 +3352,16 @@ Quelques choix techniques :
   dans la table ; elle n'écrit rien dans la table, où la position a déjà son
   entrée. Le benchmark visite environ trois fois plus de nœuds qu'avant
   elles (la recherche suit plus loin les lignes forcées), mais le SPRT
-  mesure environ +24 Elo (voir [Tournois](#tournois)).
+  mesure environ +24 Elo (voir [Tournois](#tournois)). Depuis la v1.5,
+  l'extension se dose : hors de la variante principale, un coup très
+  singulier, dont les rivaux restent au moins 15 centipions sous le seuil,
+  est cherché deux demi-coups plus loin (« extension double », six fois au
+  plus sur une même ligne) ; et un coup de la table qui n'est pas singulier,
+  mais dont le score connu dépasse déjà bêta, est cherché un demi-coup
+  moins loin (« extension négative ») : d'autres coups devraient couper
+  aussi, inutile de le creuser autant. Le benchmark visite encore 38 % de
+  nœuds de plus, et le SPRT mesure environ +44 Elo, un chiffre sans doute
+  flatté par l'arrêt rapide du test.
 - **Échec annoncé avant le coup.** Les élagages, les réductions et
   l'extension doivent savoir si un coup donne échec avant de le jouer.
   `Board::gives_check` le déduit des attaques : échec direct de la pièce qui
@@ -3395,7 +3570,8 @@ Quelques choix techniques :
 | v1.1 | recherche affinée : élagages près de l'horizon, évaluation des échanges (SEE), fenêtres d'aspiration, extension des échecs, historique des suites de coups |
 | v1.2 | réseau de troisième génération, élagages essayés un par un, tables de finales Syzygy, livre d'ouvertures intégré et livres Polyglot, recherche à plusieurs variantes, niveaux de force, page pour jouer dans le navigateur |
 | v1.3 | vitrine GitHub : intégration continue sous Linux, Windows et macOS, exécutables des trois systèmes construits par GitHub, page en ligne sur GitHub Pages, arbitre fastchess |
-| **v1.4** | réseaux de quatrième et cinquième générations, historiques gardés d'un coup à l'autre, extensions singulières, temps adapté à la recherche, quiescence plus rapide, exécutables AVX2, tables de finales lues à la demande (**cette version**) |
+| v1.4 | réseaux de quatrième et cinquième générations, historiques gardés d'un coup à l'autre, extensions singulières, temps adapté à la recherche, quiescence plus rapide, exécutables AVX2, tables de finales lues à la demande |
+| **v1.5** | extensions singulières doubles et négatives, réseau calculé en AVX2 dans tous les exécutables x86-64, outil de réglage automatique des paramètres (SPSA), sept essais de la recherche mesurés par SPRT (**cette version**) |
 
 ## Licence
 
